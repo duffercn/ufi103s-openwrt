@@ -23,11 +23,12 @@
  static int wcn36xx_init_ieee80211(struct wcn36xx *wcn)
  {
  	static const u32 cipher_suites[] = {
-@@ -1437,6 +1453,12 @@
+@@ -1437,6 +1453,13 @@
  		BIT(NL80211_IFTYPE_ADHOC) |
  		BIT(NL80211_IFTYPE_MESH_POINT);
  
-+	if (wcn->rf_id == RF_IRIS_WCN3620) {
++	if (wcn->rf_id == RF_IRIS_WCN3620 &&
++	    of_machine_is_compatible("qhyl,ufi103s")) {
 +		wcn->hw->wiphy->iface_combinations = wcn3620_ap_combinations;
 +		wcn->hw->wiphy->n_iface_combinations =
 +			ARRAY_SIZE(wcn3620_ap_combinations);
