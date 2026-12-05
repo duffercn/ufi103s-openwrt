@@ -1,0 +1,73 @@
+--- /dev/null
++++ b/arch/arm64/boot/dts/qcom/msm8916-qhyl-ufi103s.dts
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++/dts-v1/;
++
++#include "msm8916-ufi.dtsi"
++
++#include <dt-bindings/leds/common.h>
++
++/ {
++	model = "QHYL UFI-103S 4G Modem Stick";
++	compatible = "qhyl,ufi103s", "qcom,msm8916";
++};
++
++&button_restart {
++	gpios = <&tlmm 37 GPIO_ACTIVE_HIGH>;
++};
++
++&led_b {
++	function = LED_FUNCTION_WLAN;
++	gpios = <&tlmm 20 GPIO_ACTIVE_HIGH>;
++};
++
++&led_g {
++	function = LED_FUNCTION_WAN;
++	gpios = <&tlmm 21 GPIO_ACTIVE_HIGH>;
++};
++
++&led_r {
++	function = LED_FUNCTION_POWER;
++	gpios = <&tlmm 22 GPIO_ACTIVE_HIGH>;
++};
++
++&mpss {
++	pinctrl-0 = <&sim_ctrl_default>;
++	pinctrl-names = "default";
++};
++
++&button_default {
++	pins = "gpio37";
++	bias-pull-down;
++};
++
++&gpio_leds_default {
++	pins = "gpio20", "gpio21", "gpio22";
++};
++
++&tlmm {
++	sim_ctrl_default: sim-ctrl-default-state {
++		esim-sel-pins {
++			pins = "gpio0", "gpio3";
++			function = "gpio";
++			bias-disable;
++			output-low;
++		};
++
++		sim-en-pins {
++			pins = "gpio1";
++			function = "gpio";
++			bias-disable;
++			output-low;
++		};
++
++		sim-sel-pins {
++			pins = "gpio2";
++			function = "gpio";
++			bias-disable;
++			output-high;
++		};
++	};
++};

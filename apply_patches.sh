@@ -13,6 +13,10 @@ if [ ! -f "$ATH_MK" ]; then
     exit 1
 fi
 
+# Experimental WCN3620 same-channel dual AP (scoped to UFI103S in the patch)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cp "$SCRIPT_DIR/stage2/450-wcn36xx-experimental-dual-ap.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/"
+
 if grep -q 'wcn36xx' "$ATH_MK"; then
     echo "mac80211 patches already applied, skipping"
     exit 0

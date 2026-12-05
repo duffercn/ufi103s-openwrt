@@ -1,0 +1,39 @@
+#!/bin/sh
+# Independent conservative cutoff; never automatically power back on.
+set -u
+warned=0
+missing=0
+while :; do
+    pmic_found=0
+    hottest=0
+    for z in /sys/class/thermal/thermal_zone*; do
+        [ -d "$z" ] || continue
+        type=$(cat "$z/type" 2>/dev/null || true)
+        case "$type" in
+            pm8916-thermal) limit=100000 ;;
+            cpu*-thermal|modem-thermal) limit=95000 ;;
+            gpu-thermal) limit=90000 ;;
+            *) continue ;;
+        esac
+        t=$(cat "$z/temp" 2>/dev/null || true)
+        case "$t" in ''|*[!0-9]*) continue;; esac
+        [ "$type" != pm8916-thermal ] || pmic_found=1
+        [ "$t" -le "$hottest" ] || hottest=$t
+        if [ "$t" -ge "$limit" ]; then
+            logger -t dongle-thermal "overtemperature $type ${t}mC; shutting down, disconnect power and allow cooling"
+            sync
+            /sbin/poweroff
+            sleep 15
+            # If shutdown has not completed, request it again; never restart radios.
+        fi
+    done
+    if [ "$pmic_found" = 0 ]; then
+        if [ "$missing" = 0 ]; then logger -t dongle-thermal "PM8916 temperature unavailable"; fi
+        missing=1
+    else missing=0; fi
+    if [ "$hottest" -ge 90000 ] && [ "$warned" = 0 ]; then
+        logger -t dongle-thermal "high temperature ${hottest}mC"
+        warned=1
+    elif [ "$hottest" -lt 85000 ]; then warned=0; fi
+    sleep 5
+done

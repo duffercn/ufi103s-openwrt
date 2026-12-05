@@ -1,0 +1,11 @@
+# Read-only accounting for actual IPv4/IPv6 traffic on modem interface.
+counter status_4g_rx {}
+counter status_4g_tx {}
+chain status_4g_prerouting {
+    type filter hook prerouting priority -150; policy accept;
+    iifname "wwan0" counter name status_4g_rx
+}
+chain status_4g_postrouting {
+    type filter hook postrouting priority 150; policy accept;
+    oifname "wwan0" counter name status_4g_tx
+}
