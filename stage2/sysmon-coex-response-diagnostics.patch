@@ -1,0 +1,38 @@
+--- a/drivers/remoteproc/qcom_sysmon.c
++++ b/drivers/remoteproc/qcom_sysmon.c
+@@ -107,7 +107,9 @@
+ 	}
+ 
+ 	if (!sysmon->ssr_ack)
+-		dev_err(sysmon->dev, "unexpected response to sysmon event\n");
++		dev_err(sysmon->dev,
++			"unexpected response to sysmon event for %s:%s\n",
++			event->subsys_name, sysmon_state_string[event->ssr_event]);
+ 
+ out_unlock:
+ 	mutex_unlock(&sysmon->lock);
+@@ -164,8 +166,23 @@
+ 	if (!sysmon)
+ 		return -EINVAL;
+ 
+-	if (count >= ssr_ack_len && !memcmp(data, ssr_ack, ssr_ack_len))
++	if (count >= ssr_ack_len && !memcmp(data, ssr_ack, ssr_ack_len)) {
+ 		sysmon->ssr_ack = true;
++	} else {
++		/*
++		 * Read-only evidence: distinguish a known ACK token without
++		 * its terminating NUL from another firmware response.
++		 * Do not dump payloads or change ACK acceptance.
++		 */
++		bool prefix = count >= ssr_ack_len - 1 &&
++			      !memcmp(data, ssr_ack, ssr_ack_len - 1);
++		bool nul = count >= ssr_ack_len &&
++			   ((const u8 *)data)[ssr_ack_len - 1] == 0;
++
++		dev_warn_ratelimited(sysmon->dev,
++			"sysmon response mismatch: len=%d ack_prefix=%u ack_nul=%u\n",
++			count, prefix, nul);
++	}
+ 
+ 	complete(&sysmon->comp);
+ 
