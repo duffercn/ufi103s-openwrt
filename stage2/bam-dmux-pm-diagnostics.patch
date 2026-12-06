@@ -1,0 +1,49 @@
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -344,8 +344,10 @@
+ 		return NETDEV_TX_BUSY;
+ 
+ 	active = pm_runtime_get(dmux->dev);
+-	if (active < 0 && active != -EINPROGRESS)
++	if (active < 0 && active != -EINPROGRESS) {
++		dev_err_ratelimited(dmux->dev, "BAM PM: TX runtime get failed: %d\n", active);
+ 		goto drop;
++	}
+ 
+ 	ret = bam_dmux_tx_prepare_skb(bndev, skb);
+ 	if (ret)
+@@ -724,8 +726,10 @@
+ 
+ 	/* Wait until previous power down was acked */
+ 	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+-					 BAM_DMUX_REMOTE_TIMEOUT))
++					 BAM_DMUX_REMOTE_TIMEOUT)) {
++		dev_err(dev, "BAM PM: previous power-down acknowledgment timed out\n");
+ 		return -ETIMEDOUT;
++	}
+ 
+ 	/* Vote for power state */
+ 	bam_dmux_pc_vote(dmux, true);
+@@ -733,6 +737,7 @@
+ 	/* Wait for ack */
+ 	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+ 					 BAM_DMUX_REMOTE_TIMEOUT)) {
++		dev_err(dev, "BAM PM: modem power-up acknowledgment timed out\n");
+ 		bam_dmux_pc_vote(dmux, false);
+ 		return -ETIMEDOUT;
+ 	}
+@@ -740,12 +745,14 @@
+ 	/* Wait until we're up */
+ 	if (!wait_event_timeout(dmux->pc_wait, dmux->pc_state,
+ 				BAM_DMUX_REMOTE_TIMEOUT)) {
++		dev_err(dev, "BAM PM: modem power state did not become active\n");
+ 		bam_dmux_pc_vote(dmux, false);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+ 	/* Ensure that we actually initialized successfully */
+ 	if (!dmux->rx) {
++		dev_err(dev, "BAM PM: modem active but RX channel unavailable\n");
+ 		bam_dmux_pc_vote(dmux, false);
+ 		return -ENXIO;
+ 	}
