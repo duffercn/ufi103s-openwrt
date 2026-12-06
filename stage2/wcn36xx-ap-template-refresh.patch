@@ -1,0 +1,108 @@
+--- a/drivers/net/wireless/ath/wcn36xx/main.c
++++ b/drivers/net/wireless/ath/wcn36xx/main.c
+@@ -941,6 +941,17 @@
+ 			u8 old_bss_index = vif_priv->bss_index;
+ 			bool update = ufi_ap &&
+ 				      old_bss_index != WCN36XX_HAL_BSS_INVALID_IDX;
++			/*
++			 * mac80211's BEACON notification changes the template,
++			 * not the firmware BSS or self station context. A
++			 * successfully started AP only needs SEND_BEACON for
++			 * this case. Keep full BSS updates for any other flag
++			 * or an actual DTIM change.
++			 */
++			bool template_only = update && vif_priv->ap_link_ready &&
++				vif_priv->dtim_period == bss_conf->dtim_period &&
++				!(changed & ~(BSS_CHANGED_BEACON |
++					      BSS_CHANGED_AP_PROBE_RESP));
+ 			int ret;
+ 
+ 			vif_priv->dtim_period = bss_conf->dtim_period;
+@@ -950,28 +961,42 @@
+ 			 * in that case. CONFIG_BSS action=0 adds a new BSS, whereas
+ 			 * action=1 updates the existing entry for this BSSID.
+ 			 */
+-			if (!update)
+-				vif_priv->bss_index = WCN36XX_HAL_BSS_INVALID_IDX;
+-			ret = wcn36xx_smd_config_bss(wcn, vif, NULL,
+-						     vif->addr, update);
+-			if (ufi_ap) {
+-				wcn36xx_dbg(WCN36XX_DBG_HAL,
+-					    "AP BSS config: update=%d old=%u new=%u ret=%d\n",
+-					    update, old_bss_index, vif_priv->bss_index,
+-					    ret);
+-				if (ret)
+-					goto out;
++			if (!template_only) {
++				if (ufi_ap)
++					vif_priv->ap_link_ready = false;
++				if (!update)
++					vif_priv->bss_index = WCN36XX_HAL_BSS_INVALID_IDX;
++				ret = wcn36xx_smd_config_bss(wcn, vif, NULL,
++							     vif->addr, update);
++				if (ufi_ap) {
++					wcn36xx_dbg(WCN36XX_DBG_HAL,
++						    "AP BSS config: update=%d old=%u new=%u ret=%d\n",
++						    update, old_bss_index,
++						    vif_priv->bss_index, ret);
++					if (ret)
++						goto out;
++				}
+ 			}
+ 			skb = ieee80211_beacon_get_tim(hw, vif, &tim_off,
+ 						       &tim_len, 0);
+ 			if (!skb) {
++				if (ufi_ap)
++					vif_priv->ap_link_ready = false;
+ 				wcn36xx_err("failed to alloc beacon skb\n");
+ 				goto out;
+ 			}
+ 			ret = wcn36xx_smd_send_beacon(wcn, vif, skb, tim_off, 0);
+ 			dev_kfree_skb(skb);
+-			if (ufi_ap && ret)
++			if (ufi_ap && ret) {
++				vif_priv->ap_link_ready = false;
++				goto out;
++			}
++			if (template_only) {
++				dev_info_ratelimited(wcn->dev,
++					"AP beacon template refresh bss=%u changed=%#llx\n",
++					old_bss_index, changed);
+ 				goto out;
++			}
+ 
+ 			if (vif->type == NL80211_IFTYPE_ADHOC ||
+ 			    vif->type == NL80211_IFTYPE_MESH_POINT)
+@@ -979,9 +1004,12 @@
+ 			else
+ 				link_state = WCN36XX_HAL_LINK_AP_STATE;
+ 
+-			wcn36xx_smd_set_link_st(wcn, vif->addr, vif->addr,
+-						link_state);
++			ret = wcn36xx_smd_set_link_st(wcn, vif->addr, vif->addr,
++						     link_state);
++			if (ufi_ap)
++				vif_priv->ap_link_ready = !ret;
+ 		} else {
++			vif_priv->ap_link_ready = false;
+ 			wcn36xx_smd_delete_bss(wcn, vif);
+ 			wcn36xx_smd_set_link_st(wcn, vif->addr, vif->addr,
+ 						WCN36XX_HAL_LINK_IDLE_STATE);
+@@ -1042,6 +1070,7 @@
+ 	mutex_lock(&wcn->conf_mutex);
+ 
+ 	vif_priv->bss_index = WCN36XX_HAL_BSS_INVALID_IDX;
++	vif_priv->ap_link_ready = false;
+ 	INIT_LIST_HEAD(&vif_priv->sta_list);
+ 	list_add(&vif_priv->list, &wcn->vif_list);
+ 	wcn36xx_smd_add_sta_self(wcn, vif);
+--- a/drivers/net/wireless/ath/wcn36xx/wcn36xx.h
++++ b/drivers/net/wireless/ath/wcn36xx/wcn36xx.h
+@@ -135,6 +135,7 @@
+ 	enum wcn36xx_power_state pw_state;
+ 
+ 	u8 bss_index;
++	bool ap_link_ready; /* AP beacon/link commands succeeded */
+ 	/* Returned from WCN36XX_HAL_ADD_STA_SELF_RSP */
+ 	u8 self_sta_index;
+ 	u8 self_dpu_desc_index;
