@@ -7,6 +7,7 @@ import tempfile
 
 src = Path(sys.argv[1]).read_text()
 ack = src[src.index("static bool bam_dmux_ack_changed("):src.index("/* Read-only evidence:")]
+ack_write = src[src.index("static bool bam_dmux_pc_ack("):src.index("static bool bam_dmux_skb_dma_map(")]
 pc = src[src.index("/* pc_lock held:"):src.index("static irqreturn_t bam_dmux_pc_ack_irq(")]
 prefix = r'''
 #include <stdbool.h>
@@ -21,10 +22,11 @@ prefix = r'''
 typedef int irqreturn_t;
 #define IRQ_HANDLED 1
 struct bam_dmux {
-    bool vote_pending, vote_enable, pc_state;
+    bool vote_pending, vote_enable, pc_state, pc_ack_state;
     int vote_result, vote_ack_before, pc_ack_irq, pc_irq;
     int pc_ack_completion, pc_wait, pc_lock;
-    void *dev, *rx, *tx;
+    void *dev, *rx, *tx, *pc_ack;
+    unsigned pc_ack_mask;
 };
 static unsigned long jiffies, toggle_at, irq_at;
 static bool initial_level, pc_level, fail_pc_read, fail_ack_read, fail_ack_write;
@@ -39,6 +41,7 @@ static int irq_get_irqchip_state(int irq, int type, bool *level) {
 #define completion_done(c) ((void)(c), jiffies >= irq_at)
 #define dev_warn_ratelimited(dev, ...) ((void)(dev), ++warnings)
 #define dev_dbg(dev, ...) ((void)(dev))
+#define dev_err(dev, ...) ((void)(dev), ++warnings)
 #define wake_up_all(p) ((void)(p))
 #define mutex_lock(p) do { assert(!*(p)); ++*(p); } while (0)
 #define mutex_unlock(p) do { assert(*(p)==1); --*(p); } while (0)
@@ -53,8 +56,10 @@ static void bam_dmux_power_off(struct bam_dmux *d) {
 static bool bam_dmux_power_on(struct bam_dmux *d) {
     assert(d->pc_lock); ++on; d->rx=d; return true;
 }
-static bool bam_dmux_pc_ack(struct bam_dmux *d) {
-    assert(d->pc_lock); if (fail_ack_write) return false; ++acked; return true;
+static int qcom_smem_state_update_bits(void *state, unsigned mask, unsigned val) {
+    (void)state; assert(mask==1); assert(val==0 || val==1);
+    if (fail_ack_write) return -1;
+    ++acked; return 0;
 }
 '''
 suffix = r'''
@@ -63,16 +68,16 @@ static struct bam_dmux reset(void) {
     pc_level=false; fail_pc_read=fail_ack_read=fail_ack_write=false;
     warnings=off=on=acked=0;
     return (struct bam_dmux){.vote_pending=true,.vote_ack_before=true,
-        .pc_ack_irq=1,.pc_irq=2,.pc_state=true,.rx=(void*)1,.tx=(void*)2};
+        .pc_ack_irq=1,.pc_irq=2,.pc_state=true,.rx=(void*)1,.tx=(void*)2,.pc_ack_mask=1};
 }
 int main(void) {
     struct bam_dmux d;
     d=reset(); /* exact observed state: ACK 1->0, real PC low, cached high */
     assert(bam_dmux_wait_for_ack(&d) && !d.vote_pending && !d.pc_state);
-    assert(!d.rx && !d.tx && off==1 && acked==1 && warnings==2);
+    assert(!d.rx && !d.tx && off==1 && acked==1 && warnings==2 && d.pc_ack_state);
     assert(bam_dmux_pc_irq(2,&d)==IRQ_HANDLED && off==1 && acked==1);
     pc_level=true; /* subsequent real up edge must still function */
-    assert(bam_dmux_pc_irq(2,&d)==IRQ_HANDLED && d.pc_state && on==1 && acked==2);
+    assert(bam_dmux_pc_irq(2,&d)==IRQ_HANDLED && d.pc_state && on==1 && acked==2 && !d.pc_ack_state);
     assert(bam_dmux_pc_irq(2,&d)==IRQ_HANDLED && on==1 && acked==2);
     d=reset(); d.vote_enable=true; /* never release for power-up vote */
     assert(!bam_dmux_wait_for_ack(&d) && off==0 && acked==0);
@@ -94,7 +99,7 @@ int main(void) {
     assert(!d.pc_state && off==1 && acked==1);
     assert(bam_dmux_wait_for_ack(&d) && off==1 && acked==1);
     d=reset(); fail_ack_write=true;
-    assert(!bam_dmux_wait_for_ack(&d) && d.pc_state && off==1 && !acked);
+    assert(!bam_dmux_wait_for_ack(&d) && d.pc_state && off==1 && !acked && !d.pc_ack_state);
     d=reset(); irq_at=10; toggle_at=10;
     assert(bam_dmux_wait_for_ack(&d) && !off && !acked);
     d=reset(); irq_at=2; toggle_at=80;
@@ -105,7 +110,7 @@ int main(void) {
 with tempfile.TemporaryDirectory() as tmp:
     c = Path(tmp, "test.c")
     exe = Path(tmp, "test")
-    c.write_text(prefix + ack + pc + suffix)
+    c.write_text(prefix + ack + ack_write + pc + suffix)
     subprocess.run(["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror",
                     "-Wno-unused-parameter", str(c), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
