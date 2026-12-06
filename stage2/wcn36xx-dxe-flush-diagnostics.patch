@@ -1,0 +1,69 @@
+--- a/drivers/net/wireless/ath/wcn36xx/dxe.c
++++ b/drivers/net/wireless/ath/wcn36xx/dxe.c
+@@ -882,6 +882,43 @@
+ 	return ret;
+ }
+ 
++/*
++ * Read-only timeout evidence. A pending skb with VLD clear may mean that
++ * completion was not reaped; a VLD-set descriptor is still HW-owned.
++ * Do not unmap/free anything or synthesize a TX completion here.
++ */
++static void wcn36xx_dxe_report_pending(struct wcn36xx_dxe_ch *ch,
++				      const char *name)
++{
++	struct wcn36xx_dxe_ctl *start, *ctl;
++	unsigned long flags;
++	unsigned int pending = 0, hw_owned = 0, done = 0, eop = 0;
++	u32 ctrl, tail_ctrl;
++
++	spin_lock_irqsave(&ch->lock, flags);
++	start = ch->head_blk_ctl->next;
++	ctl = start;
++	do {
++		if (ctl->skb) {
++			ctrl = READ_ONCE(ctl->desc->ctrl);
++			pending++;
++			if (ctrl & WCN36xx_DXE_CTRL_VLD)
++				hw_owned++;
++			else
++				done++;
++			if (ctrl & WCN36xx_DXE_CTRL_EOP)
++				eop++;
++		}
++		ctl = ctl->next->next;
++	} while (ctl != start);
++	tail_ctrl = READ_ONCE(ch->tail_blk_ctl->desc->ctrl);
++	spin_unlock_irqrestore(&ch->lock, flags);
++
++	wcn36xx_warn("DXE flush %s: pending=%u valid=%u done=%u eop=%u tail_valid=%u\n",
++		     name, pending, hw_owned, done, eop,
++		     !!(tail_ctrl & WCN36xx_DXE_CTRL_VLD));
++}
++
+ int wcn36xx_dxe_tx_flush(struct wcn36xx *wcn)
+ {
+ 	int i = 0;
+@@ -897,6 +934,22 @@
+ 		 */
+ 		usleep_range(1000, 1100);
+ 	} while (++i < 100);
++
++	/* Observe the actual HW ownership and read-only interrupt status. */
++	wcn36xx_dxe_report_pending(&wcn->dxe_tx_l_ch, "low");
++	wcn36xx_dxe_report_pending(&wcn->dxe_tx_h_ch, "high");
++	{
++		int raw, low, high;
++
++		wcn36xx_dxe_read_register(wcn, WCN36XX_DXE_INT_SRC_RAW_REG,
++					  &raw);
++		wcn36xx_dxe_read_register(wcn, WCN36XX_DXE_CH_STATUS_REG_ADDR_TX_L,
++					  &low);
++		wcn36xx_dxe_read_register(wcn, WCN36XX_DXE_CH_STATUS_REG_ADDR_TX_H,
++					  &high);
++		wcn36xx_warn("DXE flush IRQ: raw=%08x low=%08x high=%08x\n",
++			     raw, low, high);
++	}
+ 
+ 	return -EBUSY;
+ }

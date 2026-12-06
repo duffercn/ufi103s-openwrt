@@ -1,0 +1,30 @@
+Subject: [PATCH] wcn36xx: avoid station multicast filter command in AP mode
+
+The firmware handles multicast filtering only for an associated station
+BSS. The all-multicast branch previously bypassed that guard, including
+for AP interfaces. UFI103S reports HAL_8023_MULTICAST_LIST status 16 on
+both single-AP and dual-AP startup.
+
+Inspired by the corresponding 450 patch in akbar-npj/msm8916-openwrt
+reference commit 7989230e7d5bef92a3ec9dedd52ebfc1b02a56e9.
+This fixes the invalid request only; it is not a demonstrated fix for
+the separate Wi-Fi authentication/TX completion failure.
+
+--- a/drivers/net/wireless/ath/wcn36xx/main.c
++++ b/drivers/net/wireless/ath/wcn36xx/main.c
+@@ -444,10 +444,13 @@
+ 	list_for_each_entry(tmp, &wcn->vif_list, list) {
+ 		vif = wcn36xx_priv_to_vif(tmp);
+ 
+-		/* FW handles MC filtering only when connected as STA */
++		/* FW handles MC filtering only for an associated STA BSS. */
++		if (vif->type != NL80211_IFTYPE_STATION || !tmp->sta_assoc ||
++		    tmp->bss_index == WCN36XX_HAL_BSS_INVALID_IDX)
++			continue;
+ 		if (*total & FIF_ALLMULTI)
+ 			wcn36xx_smd_set_mc_list(wcn, vif, NULL);
+-		else if (NL80211_IFTYPE_STATION == vif->type && tmp->sta_assoc)
++		else
+ 			wcn36xx_smd_set_mc_list(wcn, vif, fp);
+ 	}
+ 

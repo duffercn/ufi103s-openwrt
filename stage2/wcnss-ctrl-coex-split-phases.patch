@@ -1,0 +1,140 @@
+--- a/drivers/soc/qcom/wcnss_ctrl.c
++++ b/drivers/soc/qcom/wcnss_ctrl.c
+@@ -19,6 +19,12 @@
+ static unsigned int coex_probe_delay_ms;
+ module_param(coex_probe_delay_ms, uint, 0600);
+ MODULE_PARM_DESC(coex_probe_delay_ms, "UFI103S diagnostic delay before control requests (max 15000 ms)");
++static unsigned int coex_nv_delay_ms;
++module_param(coex_nv_delay_ms, uint, 0600);
++MODULE_PARM_DESC(coex_nv_delay_ms, "UFI103S diagnostic delay before existing NV request (max 15000 ms)");
++static unsigned int coex_populate_delay_ms;
++module_param(coex_populate_delay_ms, uint, 0600);
++MODULE_PARM_DESC(coex_populate_delay_ms, "UFI103S diagnostic delay before children populate (max 15000 ms)");
+ 
+ #define WCNSS_REQUEST_TIMEOUT	(5 * HZ)
+ #define WCNSS_CBC_TIMEOUT	(10 * HZ)
+@@ -47,6 +53,8 @@
+ 	int ack_status;
+ 
+ 	struct delayed_work probe_work;
++	struct delayed_work nv_work;
++	struct delayed_work populate_work;
+ };
+ 
+ /* message types */
+@@ -294,17 +302,32 @@
+ }
+ EXPORT_SYMBOL_GPL(qcom_wcnss_open_channel);
+ 
+-static void wcnss_async_probe(struct work_struct *work)
++static unsigned int wcnss_coex_diagnostic_delay(unsigned int requested)
++{
++	if (!of_machine_is_compatible("qhyl,ufi103s"))
++		return 0;
++	return min(requested, 15000U);
++}
++
++static void wcnss_do_populate(struct wcnss_ctrl *wcnss)
++{
++	dev_info(wcnss->dev, "coex diagnostic control populate children\n");
++	of_platform_populate(wcnss->dev->of_node, NULL, NULL, wcnss->dev);
++}
++
++static void wcnss_async_populate(struct work_struct *work)
+ {
+ 	struct wcnss_ctrl *wcnss = container_of(to_delayed_work(work),
+-					     struct wcnss_ctrl, probe_work);
++					     struct wcnss_ctrl, populate_work);
++
++	wcnss_do_populate(wcnss);
++}
++
++static void wcnss_do_nv(struct wcnss_ctrl *wcnss)
++{
++	unsigned int delay_ms;
+ 	bool expect_cbc;
+ 	int ret;
+-
+-	dev_info(wcnss->dev, "coex diagnostic control begin version request\n");
+-	ret = wcnss_request_version(wcnss);
+-	if (ret < 0)
+-		return;
+ 
+ 	dev_info(wcnss->dev, "coex diagnostic control begin existing NV download\n");
+ 	ret = wcnss_download_nv(wcnss, &expect_cbc);
+@@ -320,15 +343,41 @@
+ 			dev_err(wcnss->dev, "expected cold boot completion\n");
+ 	}
+ 
+-	dev_info(wcnss->dev, "coex diagnostic control populate children\n");
+-	of_platform_populate(wcnss->dev->of_node, NULL, NULL, wcnss->dev);
+-}
+-
+-static unsigned int wcnss_coex_diagnostic_delay(void)
+-{
+-	if (!of_machine_is_compatible("qhyl,ufi103s"))
+-		return 0;
+-	return min(READ_ONCE(coex_probe_delay_ms), 15000U);
++	delay_ms = wcnss_coex_diagnostic_delay(READ_ONCE(coex_populate_delay_ms));
++	dev_info(wcnss->dev, "coex diagnostic populate queued delay_ms=%u\n",
++		 delay_ms);
++	if (delay_ms)
++		schedule_delayed_work(&wcnss->populate_work, msecs_to_jiffies(delay_ms));
++	else
++		wcnss_do_populate(wcnss);
++}
++
++static void wcnss_async_nv(struct work_struct *work)
++{
++	struct wcnss_ctrl *wcnss = container_of(to_delayed_work(work),
++					     struct wcnss_ctrl, nv_work);
++
++	wcnss_do_nv(wcnss);
++}
++
++static void wcnss_async_probe(struct work_struct *work)
++{
++	struct wcnss_ctrl *wcnss = container_of(to_delayed_work(work),
++					     struct wcnss_ctrl, probe_work);
++	unsigned int delay_ms;
++	int ret;
++
++	dev_info(wcnss->dev, "coex diagnostic control begin version request\n");
++	ret = wcnss_request_version(wcnss);
++	if (ret < 0)
++		return;
++
++	delay_ms = wcnss_coex_diagnostic_delay(READ_ONCE(coex_nv_delay_ms));
++	dev_info(wcnss->dev, "coex diagnostic NV queued delay_ms=%u\n", delay_ms);
++	if (delay_ms)
++		schedule_delayed_work(&wcnss->nv_work, msecs_to_jiffies(delay_ms));
++	else
++		wcnss_do_nv(wcnss);
+ }
+ 
+ static int wcnss_ctrl_probe(struct rpmsg_device *rpdev)
+@@ -346,10 +395,12 @@
+ 	init_completion(&wcnss->ack);
+ 	init_completion(&wcnss->cbc);
+ 	INIT_DELAYED_WORK(&wcnss->probe_work, wcnss_async_probe);
++	INIT_DELAYED_WORK(&wcnss->nv_work, wcnss_async_nv);
++	INIT_DELAYED_WORK(&wcnss->populate_work, wcnss_async_populate);
+ 
+ 	dev_set_drvdata(&rpdev->dev, wcnss);
+ 
+-	delay_ms = wcnss_coex_diagnostic_delay();
++	delay_ms = wcnss_coex_diagnostic_delay(READ_ONCE(coex_probe_delay_ms));
+ 	dev_info(wcnss->dev, "coex diagnostic control queued delay_ms=%u\n", delay_ms);
+ 	schedule_delayed_work(&wcnss->probe_work, msecs_to_jiffies(delay_ms));
+ 
+@@ -360,7 +411,10 @@
+ {
+ 	struct wcnss_ctrl *wcnss = dev_get_drvdata(&rpdev->dev);
+ 
++	/* Cancel producers before their dependent stages. */
+ 	cancel_delayed_work_sync(&wcnss->probe_work);
++	cancel_delayed_work_sync(&wcnss->nv_work);
++	cancel_delayed_work_sync(&wcnss->populate_work);
+ 	of_platform_depopulate(&rpdev->dev);
+ }
+ 

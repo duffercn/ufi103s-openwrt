@@ -1,0 +1,9 @@
+config settings 'settings'
+	option enabled '1'
+	# 保守上限：800MHz
+	# 原厂固件是 1 核 @ 533MHz（极保守）。这里 4 核 @ 800MHz 上限，
+	# 空闲仍会降到 200MHz，实际发热低于原厂满频。
+	# 若温度偏高，改成 400000；确认凉快后可放到 998400。
+	option max_freq '800000'
+	# 在线核心数：4 = 全开；2 = 只用前两核
+	option online_cpus '4'

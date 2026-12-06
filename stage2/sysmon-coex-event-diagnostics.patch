@@ -1,0 +1,102 @@
+--- a/drivers/remoteproc/qcom_sysmon.c
++++ b/drivers/remoteproc/qcom_sysmon.c
+@@ -93,6 +93,8 @@
+ 	reinit_completion(&sysmon->comp);
+ 	sysmon->ssr_ack = false;
+ 
++	dev_info(sysmon->dev, "sysmon event send rpmsg peer=%s phase=%s len=%d\n",
++		 event->subsys_name, sysmon_state_string[event->ssr_event], len);
+ 	ret = rpmsg_send(sysmon->ept, req, len);
+ 	if (ret < 0) {
+ 		dev_err(sysmon->dev, "failed to send sysmon event\n");
+@@ -110,6 +112,9 @@
+ 		dev_err(sysmon->dev,
+ 			"unexpected response to sysmon event for %s:%s\n",
+ 			event->subsys_name, sysmon_state_string[event->ssr_event]);
++	else
++		dev_info(sysmon->dev, "sysmon event ack rpmsg peer=%s phase=%s\n",
++			 event->subsys_name, sysmon_state_string[event->ssr_event]);
+ 
+ out_unlock:
+ 	mutex_unlock(&sysmon->lock);
+@@ -410,6 +415,9 @@
+ 	req.evt_driven_valid = true;
+ 	req.evt_driven = SSCTL_SSR_EVENT_FORCED;
+ 
++	dev_info(sysmon->dev, "sysmon event send ssctl peer=%s phase=%s version=%d\n",
++		 event->subsys_name, sysmon_state_string[event->ssr_event],
++		 sysmon->ssctl_version);
+ 	ret = qmi_send_request(&sysmon->qmi, &sysmon->ssctl, &txn,
+ 			       SSCTL_SUBSYS_EVENT_REQ, 40,
+ 			       ssctl_subsys_event_req_ei, &req);
+@@ -423,9 +431,11 @@
+ 	if (ret < 0)
+ 		dev_err(sysmon->dev, "timeout waiting for subsystem event response\n");
+ 	else if (resp.resp.result)
+-		dev_err(sysmon->dev, "subsystem event rejected\n");
++		dev_err(sysmon->dev, "subsystem event rejected result=%u error=%u\n",
++			resp.resp.result, resp.resp.error);
+ 	else
+-		dev_dbg(sysmon->dev, "subsystem event accepted\n");
++		dev_info(sysmon->dev, "sysmon event ack ssctl peer=%s phase=%s\n",
++			 event->subsys_name, sysmon_state_string[event->ssr_event]);
+ }
+ 
+ /**
+@@ -461,6 +471,8 @@
+ 	sysmon->ssctl.sq_port = svc->port;
+ 
+ 	svc->priv = sysmon;
++	dev_info(sysmon->dev, "sysmon ssctl service online version=%d instance=%u\n",
++		 sysmon->ssctl_version, svc->instance);
+ 
+ 	complete(&sysmon->ssctl_comp);
+ 
+@@ -476,6 +488,8 @@
+ {
+ 	struct qcom_sysmon *sysmon = svc->priv;
+ 
++	dev_info(sysmon->dev, "sysmon ssctl service offline version=%d\n",
++		 sysmon->ssctl_version);
+ 	sysmon->ssctl_version = 0;
+ }
+ 
+@@ -541,6 +555,10 @@
+ 			ssctl_send_event(sysmon, &event);
+ 		else if (sysmon->ept)
+ 			sysmon_send_event(sysmon, &event);
++		else
++			dev_info(sysmon->dev, "sysmon replay no transport peer=%s phase=%s version=%d\n",
++				 event.subsys_name, sysmon_state_string[event.ssr_event],
++				 sysmon->ssctl_version);
+ 		mutex_unlock(&target->state_lock);
+ 	}
+ 	mutex_unlock(&sysmon_lock);
+@@ -617,6 +635,11 @@
+ 		ssctl_send_event(sysmon, sysmon_event);
+ 	else if (sysmon->ept)
+ 		sysmon_send_event(sysmon, sysmon_event);
++	else
++		dev_info(sysmon->dev, "sysmon notify no transport peer=%s phase=%s version=%d\n",
++			 sysmon_event->subsys_name,
++			 sysmon_state_string[sysmon_event->ssr_event],
++			 sysmon->ssctl_version);
+ 
+ 	return NOTIFY_DONE;
+ }
+@@ -789,6 +812,7 @@
+ 
+ 	rpdev->ept->priv = sysmon;
+ 	sysmon->ept = rpdev->ept;
++	dev_info(sysmon->dev, "sysmon rpmsg channel online\n");
+ 
+ 	return 0;
+ }
+@@ -803,6 +827,7 @@
+ {
+ 	struct qcom_sysmon *sysmon = rpdev->ept->priv;
+ 
++	dev_info(sysmon->dev, "sysmon rpmsg channel offline\n");
+ 	sysmon->ept = NULL;
+ }
+ 

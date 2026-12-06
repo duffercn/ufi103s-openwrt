@@ -1,0 +1,82 @@
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -68,7 +68,9 @@
+ struct bam_dmux {
+ 	struct device *dev;
+ 
+-	int pc_irq;
++	int pc_irq, pc_ack_irq;
++	int vote_ack_before, vote_result;
++	bool vote_enable;
+ 	bool pc_state, pc_ack_state;
+ 	struct qcom_smem_state *pc, *pc_ack;
+ 	u32 pc_mask, pc_ack_mask;
+@@ -95,9 +97,34 @@
+ 
+ static void bam_dmux_pc_vote(struct bam_dmux *dmux, bool enable)
+ {
++	bool ack_level = false;
++	int ret;
++
++	ret = irq_get_irqchip_state(dmux->pc_ack_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &ack_level);
++	dmux->vote_ack_before = ret ? ret : ack_level;
++	dmux->vote_enable = enable;
+ 	reinit_completion(&dmux->pc_ack_completion);
+-	qcom_smem_state_update_bits(dmux->pc, dmux->pc_mask,
+-				    enable ? dmux->pc_mask : 0);
++	dmux->vote_result = qcom_smem_state_update_bits(dmux->pc, dmux->pc_mask,
++						       enable ? dmux->pc_mask : 0);
++}
++
++/* Read-only evidence: distinguish a changed ACK pin from an absent toggle. */
++static void bam_dmux_log_ack_timeout(struct bam_dmux *dmux)
++{
++	bool ack_level = false, pc_level = false;
++	int ack_ret, pc_ret;
++
++	ack_ret = irq_get_irqchip_state(dmux->pc_ack_irq,
++				       IRQCHIP_STATE_LINE_LEVEL, &ack_level);
++	pc_ret = irq_get_irqchip_state(dmux->pc_irq,
++				      IRQCHIP_STATE_LINE_LEVEL, &pc_level);
++
++	dev_err(dmux->dev,
++		"BAM PM: vote=%u update_ret=%d ack_before=%d ack_now=%d pc_now=%d pc_cached=%u\n",
++		dmux->vote_enable, dmux->vote_result, dmux->vote_ack_before,
++		ack_ret ? ack_ret : ack_level, pc_ret ? pc_ret : pc_level,
++		READ_ONCE(dmux->pc_state));
+ }
+ 
+ static void bam_dmux_pc_ack(struct bam_dmux *dmux)
+@@ -728,6 +755,7 @@
+ 	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+ 					 BAM_DMUX_REMOTE_TIMEOUT)) {
+ 		dev_err(dev, "BAM PM: previous power-down acknowledgment timed out\n");
++		bam_dmux_log_ack_timeout(dmux);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -738,6 +766,7 @@
+ 	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+ 					 BAM_DMUX_REMOTE_TIMEOUT)) {
+ 		dev_err(dev, "BAM PM: modem power-up acknowledgment timed out\n");
++		bam_dmux_log_ack_timeout(dmux);
+ 		bam_dmux_pc_vote(dmux, false);
+ 		return -ETIMEDOUT;
+ 	}
+@@ -746,6 +775,7 @@
+ 	if (!wait_event_timeout(dmux->pc_wait, dmux->pc_state,
+ 				BAM_DMUX_REMOTE_TIMEOUT)) {
+ 		dev_err(dev, "BAM PM: modem power state did not become active\n");
++		bam_dmux_log_ack_timeout(dmux);
+ 		bam_dmux_pc_vote(dmux, false);
+ 		return -ETIMEDOUT;
+ 	}
+@@ -793,6 +823,7 @@
+ 	pc_ack_irq = platform_get_irq_byname(pdev, "pc-ack");
+ 	if (pc_ack_irq < 0)
+ 		return pc_ack_irq;
++	dmux->pc_ack_irq = pc_ack_irq;
+ 
+ 	dmux->pc = devm_qcom_smem_state_get(dev, "pc", &bit);
+ 	if (IS_ERR(dmux->pc))

@@ -25,6 +25,7 @@ RUN git clone https://git.openwrt.org/openwrt/openwrt.git openwrt && \
 
 # Apply mac80211 patches (wcn36xx/ath10k-sdio support)
 COPY --chmod=755 apply_patches.sh ./
+COPY stage2/450-wcn36xx-experimental-dual-ap.patch stage2/wcn36xx-ap-multicast-filter-fix.patch stage2/wcn36xx-ap-bss-update.patch stage2/wcn36xx-ap-template-refresh.patch ./stage2/
 RUN ./apply_patches.sh openwrt
 
 # Update and install feeds

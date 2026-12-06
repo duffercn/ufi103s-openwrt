@@ -52,4 +52,20 @@ define Device/generic-uf02
 endef
 TARGET_DEVICES += generic-uf02
 
+define Device/qhyl-ufi103s
+  $(Device/msm8916)
+  # UFI103S uses its verified community boot chain and same-device firmware.
+  # Do not distribute the incompatible OEM-style GPT/flasher bundle.
+  ARTIFACTS :=
+  DEVICE_VENDOR := QHYL
+  DEVICE_MODEL := UFI-103S
+  SUPPORTED_DEVICES := qhyl,ufi103s
+  FILESYSTEMS := squashfs
+  DEVICE_PACKAGES := wpad-basic-wolfssl rmtfs uci-usb-gadget \
+                     block-mount f2fs-tools \
+                     msm-firmware-dumper \
+                     ufi103s-tools zerotier sing-box curl
+endef
+TARGET_DEVICES += qhyl-ufi103s
+
 endif

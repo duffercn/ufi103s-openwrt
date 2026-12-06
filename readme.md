@@ -176,3 +176,18 @@ The modem requires region-specific MCFG configuration files.
 - **[@Mio-sha512](https://github.com/Mio-sha512/OpenStick-Builder)** - USB gadget and firmware loader concepts
 - **[@AlienWolfX](https://github.com/AlienWolfX/UZ801-USB_MODEM/wiki/Troubleshooting)** - Carrier policy troubleshooting guide
 - **[@gw826943555](https://github.com/gw826943555/luci-app-tailscale) & [@asvow](https://github.com/asvow)** - Tailscale LuCI application
+
+## UFI103S experimental downstream port
+
+This fork includes a downstream QHYL UFI103S / MSM8916 target developed on OpenWrt 25.12.6 (Linux 6.12.112). This is a hardware-tested development candidate, **not an upstream-supported release**.
+
+- Device tree and target configuration for QHYL UFI103S; Qualcomm TSENS probe handling.
+- BAM-DMUX power-state reconciliation and qcom_sysmon startup transport readiness changes; see the related [hardware observations](https://github.com/akbar-npj/msm8916-openwrt/issues/185). Existing upstream BAM-DMUX work must be reviewed before upstreaming.
+- Experimental same-channel dual AP support for WCN3620, including BSS and beacon lifecycle handling. A single AP is the recommended default; dual AP is opt-in and still requires longer real-hardware testing.
+- Firmware extraction safeguards and journal-preserving overlay handling. See [firmware pairing and extraction notes](https://github.com/akbar-npj/msm8916-openwrt/issues/184).
+
+The production patches are integrated through the target and `apply_patches.sh`; additional diagnostic files in `stage2/` are optional, not enabled by the standard build. The source snapshot used for the full local offline-validated build is recorded as 4c47f2b in the development repository. For a matching build, use OpenWrt v25.12.6, copy `diffconfig_ufi103s` to `.config`, run `make defconfig` and build with the existing Docker workflow. UFI103S output is limited to boot/system/sysupgrade; **do not use other boards' whole-disk flash scripts or guessed partition numbers**.
+
+The standard image intentionally excludes proprietary modem/WLAN firmware and per-device calibration: obtain and verify the appropriate matching files from the **same physical device's original backup** before provisioning. Do not copy another device's radio calibration, identity or entire storage image. Keep bootloader/partition layout and device-specific configurations separate. No private configuration or stock firmware blobs are distributed in this source fork.
+
+A full standard build and offline inspection passed; the prior same-device private image has been used on hardware. A clean installation of this exact production build and long-term/multi-device validation are still in progress. Please treat it as a development candidate rather than an unattended upgrade.

@@ -1,0 +1,42 @@
+--- a/drivers/net/wireless/ath/wcn36xx/dxe.c
++++ b/drivers/net/wireless/ath/wcn36xx/dxe.c
+@@ -354,7 +354,8 @@
+ 	spin_unlock_irqrestore(&wcn->dxe_lock, flags);
+ 
+ 	if (!skb) {
+-		wcn36xx_warn("Spurious TX complete indication\n");
++		wcn36xx_warn("Spurious TX complete indication (firmware status=%u)\n",
++			      status);
+ 		return;
+ 	}
+ 
+@@ -389,6 +390,7 @@
+ 	if (!skb)
+ 		return;
+ 
++	wcn36xx_dbg(WCN36XX_DBG_DXE, "WCN ACK: timeout with pending skb\n");
+ 	info = IEEE80211_SKB_CB(skb);
+ 	info->flags &= ~IEEE80211_TX_STAT_ACK;
+ 	info->flags &= ~IEEE80211_TX_STAT_NOACK_TRANSMITTED;
+@@ -429,6 +431,8 @@
+ 					if (WARN_ON(wcn->tx_ack_skb))
+ 						ieee80211_free_txskb(wcn->hw, wcn->tx_ack_skb);
+ 					wcn->tx_ack_skb = ctl->skb; /* Tracking ref */
++					wcn36xx_dbg(WCN36XX_DBG_DXE,
++						    "WCN ACK: DMA reaped, timer armed\n");
+ 					mod_timer(&wcn->tx_ack_timer, jiffies + HZ / 10);
+ 					spin_unlock(&wcn->dxe_lock);
+ 				}
+--- a/drivers/net/wireless/ath/wcn36xx/txrx.c
++++ b/drivers/net/wireless/ath/wcn36xx/txrx.c
+@@ -674,7 +674,9 @@
+ 	bd.dpu_rf = WCN36XX_BMU_WQ_TX;
+ 
+ 	if (unlikely(ack_ind)) {
+-		wcn36xx_dbg(WCN36XX_DBG_DXE, "TX_ACK status requested\n");
++		wcn36xx_dbg(WCN36XX_DBG_DXE,
++			    "TX_ACK status requested (fc=%04x)\n",
++			    le16_to_cpu(hdr->frame_control));
+ 
+ 		/* Only one at a time is supported by fw. Stop the TX queues
+ 		 * until the ack status gets back.

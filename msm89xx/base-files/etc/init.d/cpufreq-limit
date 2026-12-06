@@ -1,0 +1,58 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# 保守 CPU 限制。原厂 UFI-103S 固件只开 1 核 @ 533MHz，说明该板散热有限。
+# 本脚本按 /etc/config/cpufreq 限制在线核心数与最高频率，开机自动应用。
+#
+# 只对 QHYL UFI-103S 生效，不影响其它 msm8916 设备。
+
+START=99
+
+is_target_board() {
+	local compat
+	compat="$(tr '\0' ' ' < /proc/device-tree/compatible 2>/dev/null)"
+	case "$compat" in
+		*qhyl,ufi103s*) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+
+apply_limit() {
+	local max_freq online_cpus n d f pick
+
+	is_target_board || return 0
+
+	config_load cpufreq
+	config_get_bool enabled settings enabled 1
+	[ "$enabled" = "1" ] || return 0
+	config_get max_freq settings max_freq 800000
+	config_get online_cpus settings online_cpus 4
+
+	# 1) 限制在线核心数
+	n=0
+	for d in /sys/devices/system/cpu/cpu[0-9]*; do
+		[ -d "$d" ] || continue
+		n=$((n + 1))
+		if [ "$n" -gt "$online_cpus" ]; then
+			echo 0 > "$d/online" 2>/dev/null
+		fi
+	done
+
+	# 2) 限制最高频率：取 available 里 <= max_freq 的最大一档
+	for d in /sys/devices/system/cpu/cpu[0-9]*/cpufreq; do
+		[ -r "$d/scaling_available_frequencies" ] || continue
+		pick=""
+		for f in $(cat "$d/scaling_available_frequencies"); do
+			[ "$f" -le "$max_freq" ] || continue
+			if [ -z "$pick" ] || [ "$f" -gt "$pick" ]; then
+				pick="$f"
+			fi
+		done
+		[ -n "$pick" ] && echo "$pick" > "$d/scaling_max_freq" 2>/dev/null
+	done
+
+	logger -t cpufreq-limit "applied: max_freq=${max_freq} online_cpus=${online_cpus}"
+}
+
+start() { apply_limit; }
+boot() { apply_limit; }

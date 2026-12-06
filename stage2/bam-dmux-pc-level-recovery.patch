@@ -1,0 +1,200 @@
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -14,6 +14,7 @@
+ #include <linux/jiffies.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/netdevice.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -73,6 +74,7 @@
+ 	int vote_ack_before, vote_result;
+ 	bool vote_enable, vote_pending;
+ 	bool pc_state, pc_ack_state;
++	struct mutex pc_lock; /* Serialize remote PC handling and timeout reconciliation */
+ 	struct qcom_smem_state *pc, *pc_ack;
+ 	u32 pc_mask, pc_ack_mask;
+ 	wait_queue_head_t pc_wait;
+@@ -127,6 +129,8 @@
+ 	return !ret && level != dmux->vote_ack_before;
+ }
+ 
++static bool bam_dmux_reconcile_pc_down(struct bam_dmux *dmux);
++
+ static bool bam_dmux_wait_for_ack(struct bam_dmux *dmux)
+ {
+ 	unsigned long deadline = jiffies + BAM_DMUX_REMOTE_TIMEOUT;
+@@ -168,14 +172,17 @@
+ 	/*
+ 	 * A missed IRQ must not leave runtime PM permanently failed when the
+ 	 * remote has really acknowledged. Require the live PC level to match
+-	 * the driver's cached state as well; do not bypass a pending PC
+-	 * transition or assume the DMA channels are ready.
++	 * the driver's cached state as well, or explicitly process a verified
++	 * pending PC down transition before allowing the next vote.
+ 	 */
+ 	if (!bam_dmux_ack_changed(dmux))
+ 		return false;
+ 	ret = irq_get_irqchip_state(dmux->pc_irq,
+ 				    IRQCHIP_STATE_LINE_LEVEL, &pc_level);
+-	if (ret || pc_level != READ_ONCE(dmux->pc_state))
++	if (ret)
++		return false;
++	if (pc_level != READ_ONCE(dmux->pc_state) &&
++	    !bam_dmux_reconcile_pc_down(dmux))
+ 		return false;
+ 	dev_warn_ratelimited(dmux->dev,
+ 			     "BAM PM: ACK level confirmed after IRQ wait timed out (vote=%u)\n",
+@@ -203,11 +210,18 @@
+ 		READ_ONCE(dmux->pc_state));
+ }
+ 
+-static void bam_dmux_pc_ack(struct bam_dmux *dmux)
++static bool bam_dmux_pc_ack(struct bam_dmux *dmux)
+ {
+-	qcom_smem_state_update_bits(dmux->pc_ack, dmux->pc_ack_mask,
+-				    dmux->pc_ack_state ? 0 : dmux->pc_ack_mask);
++	int ret;
++
++	ret = qcom_smem_state_update_bits(dmux->pc_ack, dmux->pc_ack_mask,
++					 dmux->pc_ack_state ? 0 : dmux->pc_ack_mask);
++	if (ret) {
++		dev_err(dmux->dev, "BAM PM: PC acknowledgment update failed: %d\n", ret);
++		return false;
++	}
+ 	dmux->pc_ack_state = !dmux->pc_ack_state;
++	return true;
+ }
+ 
+ static bool bam_dmux_skb_dma_map(struct bam_dmux_skb_dma *skb_dma,
+@@ -778,26 +792,79 @@
+ 	bam_dmux_free_skbs(dmux->rx_skbs, DMA_FROM_DEVICE);
+ }
+ 
+-static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
++/* pc_lock held: only acknowledge a real transition, once. */
++static bool bam_dmux_handle_pc(struct bam_dmux *dmux, bool new_state)
+ {
+-	struct bam_dmux *dmux = data;
+-	bool new_state = !dmux->pc_state;
++	if (new_state == dmux->pc_state)
++		return true;
+ 
+ 	dev_dbg(dmux->dev, "pc: %u\n", new_state);
+ 
+ 	if (new_state) {
+-		if (bam_dmux_power_on(dmux))
+-			bam_dmux_pc_ack(dmux);
+-		else
++		if (!bam_dmux_power_on(dmux) || !bam_dmux_pc_ack(dmux)) {
+ 			bam_dmux_power_off(dmux);
++			return false;
++		}
+ 	} else {
+ 		bam_dmux_power_off(dmux);
+-		bam_dmux_pc_ack(dmux);
++		if (!bam_dmux_pc_ack(dmux))
++			return false;
+ 	}
+ 
+-	dmux->pc_state = new_state;
++	WRITE_ONCE(dmux->pc_state, new_state);
+ 	wake_up_all(&dmux->pc_wait);
++	return true;
++}
+ 
++/*
++ * A real down-vote ACK can arrive without the corresponding PC edge.
++ * Reconcile only the observed power-down case before issuing any new
++ * host vote. The runtime resume callback is still in the suspended
++ * state and no TX runtime-PM user has obtained a reference.
++ */
++static bool bam_dmux_reconcile_pc_down(struct bam_dmux *dmux)
++{
++	bool level = true, ok = false;
++	int ret;
++
++	mutex_lock(&dmux->pc_lock);
++	if (!dmux->vote_pending || dmux->vote_enable || dmux->vote_result ||
++	    dmux->vote_ack_before < 0 || !bam_dmux_ack_changed(dmux))
++		goto out;
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	if (ret || level)
++		goto out;
++	if (dmux->pc_state) {
++		if (!bam_dmux_handle_pc(dmux, false))
++			goto out;
++		dev_warn_ratelimited(dmux->dev,
++				     "BAM PM: reconciled missed PC down transition\n");
++	}
++	/* A new remote vote or an unavailable read must not be ignored. */
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	ok = !ret && !level && !dmux->pc_state &&
++	     !dmux->rx && !dmux->tx && bam_dmux_ack_changed(dmux);
++out:
++	mutex_unlock(&dmux->pc_lock);
++	return ok;
++}
++
++static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
++{
++	struct bam_dmux *dmux = data;
++	bool level;
++	int ret;
++
++	mutex_lock(&dmux->pc_lock);
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	if (!ret)
++		bam_dmux_handle_pc(dmux, level);
++	else
++		dev_warn_ratelimited(dmux->dev, "BAM PM: unable to read PC IRQ level: %d\n", ret);
++	mutex_unlock(&dmux->pc_lock);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -882,6 +949,7 @@
+ 	struct bam_dmux *dmux;
+ 	int ret, pc_ack_irq, i;
+ 	unsigned int bit;
++	bool pc_level;
+ 
+ 	dmux = devm_kzalloc(dev, sizeof(*dmux), GFP_KERNEL);
+ 	if (!dmux)
+@@ -911,6 +979,7 @@
+ 				     "Failed to get pc-ack state\n");
+ 	dmux->pc_ack_mask = BIT(bit);
+ 
++	mutex_init(&dmux->pc_lock);
+ 	init_waitqueue_head(&dmux->pc_wait);
+ 	init_completion(&dmux->pc_ack_completion);
+ 	complete_all(&dmux->pc_ack_completion);
+@@ -942,19 +1011,16 @@
+ 	if (ret)
+ 		goto err_disable_pm;
+ 
++	/* Serialize initial sampling with the threaded PC IRQ. */
++	mutex_lock(&dmux->pc_lock);
+ 	ret = irq_get_irqchip_state(dmux->pc_irq, IRQCHIP_STATE_LINE_LEVEL,
+-				    &dmux->pc_state);
++				    &pc_level);
++	if (!ret)
++		bam_dmux_handle_pc(dmux, pc_level);
++	mutex_unlock(&dmux->pc_lock);
+ 	if (ret)
+ 		goto err_disable_pm;
+ 
+-	/* Check if remote finished initialization before us */
+-	if (dmux->pc_state) {
+-		if (bam_dmux_power_on(dmux))
+-			bam_dmux_pc_ack(dmux);
+-		else
+-			bam_dmux_power_off(dmux);
+-	}
+-
+ 	return 0;
+ 
+ err_disable_pm:

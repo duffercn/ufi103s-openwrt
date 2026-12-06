@@ -1,0 +1,126 @@
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -11,6 +11,7 @@
+ #include <linux/dmaengine.h>
+ #include <linux/if_arp.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -70,7 +71,7 @@
+ 
+ 	int pc_irq, pc_ack_irq;
+ 	int vote_ack_before, vote_result;
+-	bool vote_enable;
++	bool vote_enable, vote_pending;
+ 	bool pc_state, pc_ack_state;
+ 	struct qcom_smem_state *pc, *pc_ack;
+ 	u32 pc_mask, pc_ack_mask;
+@@ -104,11 +105,86 @@
+ 				    IRQCHIP_STATE_LINE_LEVEL, &ack_level);
+ 	dmux->vote_ack_before = ret ? ret : ack_level;
+ 	dmux->vote_enable = enable;
++	dmux->vote_pending = true;
+ 	reinit_completion(&dmux->pc_ack_completion);
+ 	dmux->vote_result = qcom_smem_state_update_bits(dmux->pc, dmux->pc_mask,
+ 						       enable ? dmux->pc_mask : 0);
+ }
+ 
++/*
++ * SMSM ACK is a toggle, not an assertion. An IRQ is a wakeup hint;
++ * a changed live level confirms the vote even when its IRQ was missed.
++ * Validate both down and up votes so a late interrupt cannot acknowledge
++ * the following vote by itself.
++ */
++static bool bam_dmux_ack_changed(struct bam_dmux *dmux)
++{
++	bool level = false;
++	int ret;
++
++	ret = irq_get_irqchip_state(dmux->pc_ack_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	return !ret && level != dmux->vote_ack_before;
++}
++
++static bool bam_dmux_wait_for_ack(struct bam_dmux *dmux)
++{
++	unsigned long deadline = jiffies + BAM_DMUX_REMOTE_TIMEOUT;
++	unsigned long now;
++	bool pc_level = false;
++	int ret;
++
++	/* Before the first vote, there is no outstanding ACK. */
++	if (!dmux->vote_pending)
++		return true;
++	if (dmux->vote_result)
++		return false;
++
++	/* Keep existing behavior on IRQ providers without level reads. */
++	if (dmux->vote_ack_before < 0) {
++		if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
++						 BAM_DMUX_REMOTE_TIMEOUT))
++			return false;
++		goto done;
++	}
++
++	/*
++	 * Retain normal IRQ ordering and the entire existing timeout.
++	 * If an unrelated late IRQ completes the wait, require the expected
++	 * level toggle before accepting it, then wait for the real ACK.
++	 */
++	for (;;) {
++		now = jiffies;
++		if (time_after_eq(now, deadline))
++			break;
++		if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
++						 deadline - now))
++			break;
++		if (bam_dmux_ack_changed(dmux))
++			goto done;
++		reinit_completion(&dmux->pc_ack_completion);
++	}
++
++	/*
++	 * A missed IRQ must not leave runtime PM permanently failed when the
++	 * remote has really acknowledged. Require the live PC level to match
++	 * the driver's cached state as well; do not bypass a pending PC
++	 * transition or assume the DMA channels are ready.
++	 */
++	if (!bam_dmux_ack_changed(dmux))
++		return false;
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &pc_level);
++	if (ret || pc_level != READ_ONCE(dmux->pc_state))
++		return false;
++	dev_warn_ratelimited(dmux->dev,
++			     "BAM PM: ACK level confirmed after IRQ wait timed out (vote=%u)\n",
++			     dmux->vote_enable);
++done:
++	dmux->vote_pending = false;
++	return true;
++}
++
+ /* Read-only evidence: distinguish a changed ACK pin from an absent toggle. */
+ static void bam_dmux_log_ack_timeout(struct bam_dmux *dmux)
+ {
+@@ -752,8 +828,7 @@
+ 	dev_dbg(dev, "runtime resume\n");
+ 
+ 	/* Wait until previous power down was acked */
+-	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+-					 BAM_DMUX_REMOTE_TIMEOUT)) {
++	if (!bam_dmux_wait_for_ack(dmux)) {
+ 		dev_err(dev, "BAM PM: previous power-down acknowledgment timed out\n");
+ 		bam_dmux_log_ack_timeout(dmux);
+ 		return -ETIMEDOUT;
+@@ -763,8 +838,7 @@
+ 	bam_dmux_pc_vote(dmux, true);
+ 
+ 	/* Wait for ack */
+-	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+-					 BAM_DMUX_REMOTE_TIMEOUT)) {
++	if (!bam_dmux_wait_for_ack(dmux)) {
+ 		dev_err(dev, "BAM PM: modem power-up acknowledgment timed out\n");
+ 		bam_dmux_log_ack_timeout(dmux);
+ 		bam_dmux_pc_vote(dmux, false);

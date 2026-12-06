@@ -1,0 +1,101 @@
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -129,7 +129,7 @@
+ 	return !ret && level != dmux->vote_ack_before;
+ }
+ 
+-static bool bam_dmux_reconcile_pc_down(struct bam_dmux *dmux);
++static bool bam_dmux_reconcile_pc(struct bam_dmux *dmux, bool pending);
+ 
+ static bool bam_dmux_wait_for_ack(struct bam_dmux *dmux)
+ {
+@@ -173,7 +173,7 @@
+ 	 * A missed IRQ must not leave runtime PM permanently failed when the
+ 	 * remote has really acknowledged. Require the live PC level to match
+ 	 * the driver's cached state as well, or explicitly process a verified
+-	 * pending PC down transition before allowing the next vote.
++	 * PC transition using the corresponding real remote power level.
+ 	 */
+ 	if (!bam_dmux_ack_changed(dmux))
+ 		return false;
+@@ -182,7 +182,7 @@
+ 	if (ret)
+ 		return false;
+ 	if (pc_level != READ_ONCE(dmux->pc_state) &&
+-	    !bam_dmux_reconcile_pc_down(dmux))
++	    !bam_dmux_reconcile_pc(dmux, true))
+ 		return false;
+ 	dev_warn_ratelimited(dmux->dev,
+ 			     "BAM PM: ACK level confirmed after IRQ wait timed out (vote=%u)\n",
+@@ -817,35 +817,47 @@
+ }
+ 
+ /*
+- * A real down-vote ACK can arrive without the corresponding PC edge.
+- * Reconcile only the observed power-down case before issuing any new
+- * host vote. The runtime resume callback is still in the suspended
+- * state and no TX runtime-PM user has obtained a reference.
++ * ACK and PC are separate SMSM signals. Both can arrive without their
++ * IRQs. Only reconcile the actual PC level matching the successful
++ * host vote and a real ACK toggle. During runtime resume no TX user
++ * has yet acquired a successful runtime PM reference.
++ *
++ * pending=false is used only after the up ACK has already been
++ * accepted, during the subsequent wait for PC to become active.
+  */
+-static bool bam_dmux_reconcile_pc_down(struct bam_dmux *dmux)
++static bool bam_dmux_reconcile_pc(struct bam_dmux *dmux, bool pending)
+ {
+-	bool level = true, ok = false;
++	bool level, expected, ok = false;
+ 	int ret;
+ 
+ 	mutex_lock(&dmux->pc_lock);
+-	if (!dmux->vote_pending || dmux->vote_enable || dmux->vote_result ||
++	if ((pending && !dmux->vote_pending) || dmux->vote_result ||
+ 	    dmux->vote_ack_before < 0 || !bam_dmux_ack_changed(dmux))
+ 		goto out;
++	expected = dmux->vote_enable;
++	if (!pending && !expected)
++		goto out;
+ 	ret = irq_get_irqchip_state(dmux->pc_irq,
+ 				    IRQCHIP_STATE_LINE_LEVEL, &level);
+-	if (ret || level)
++	if (ret || level != expected)
+ 		goto out;
+-	if (dmux->pc_state) {
+-		if (!bam_dmux_handle_pc(dmux, false))
++
++	if (dmux->pc_state != expected) {
++		/* Do not allocate a second set of channels on an up edge. */
++		if (expected && (dmux->rx || dmux->tx))
++			goto out;
++		if (!bam_dmux_handle_pc(dmux, expected))
+ 			goto out;
+ 		dev_warn_ratelimited(dmux->dev,
+-				     "BAM PM: reconciled missed PC down transition\n");
++				     "BAM PM: reconciled missed PC %s transition\n",
++				     expected ? "up" : "down");
+ 	}
+-	/* A new remote vote or an unavailable read must not be ignored. */
++	/* Do not accept a new remote transition or a failed DMA setup. */
+ 	ret = irq_get_irqchip_state(dmux->pc_irq,
+ 				    IRQCHIP_STATE_LINE_LEVEL, &level);
+-	ok = !ret && !level && !dmux->pc_state &&
+-	     !dmux->rx && !dmux->tx && bam_dmux_ack_changed(dmux);
++	ok = !ret && level == expected && dmux->pc_state == expected &&
++	     (expected ? !!dmux->rx : (!dmux->rx && !dmux->tx)) &&
++	     bam_dmux_ack_changed(dmux);
+ out:
+ 	mutex_unlock(&dmux->pc_lock);
+ 	return ok;
+@@ -914,7 +926,8 @@
+ 
+ 	/* Wait until we're up */
+ 	if (!wait_event_timeout(dmux->pc_wait, dmux->pc_state,
+-				BAM_DMUX_REMOTE_TIMEOUT)) {
++				BAM_DMUX_REMOTE_TIMEOUT) &&
++	    !bam_dmux_reconcile_pc(dmux, false)) {
+ 		dev_err(dev, "BAM PM: modem power state did not become active\n");
+ 		bam_dmux_log_ack_timeout(dmux);
+ 		bam_dmux_pc_vote(dmux, false);

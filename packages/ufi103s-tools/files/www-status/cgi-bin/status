@@ -1,0 +1,57 @@
+#!/bin/sh
+# Read-only telemetry. Never evaluates request parameters or exposes credentials.
+printf 'Content-Type: application/json\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n'
+num() { case "$1" in ''|*[!0-9]*) printf 0;; *) printf '%s' "$1";; esac; }
+readnum() { num "$(cat "$1" 2>/dev/null)"; }
+pmic_temp() {
+  for z in /sys/class/thermal/thermal_zone*; do
+    [ "$(cat "$z/type" 2>/dev/null)" = pm8916-thermal ] || continue
+    readnum "$z/temp"
+    return
+  done
+  printf 0
+}
+stations() { iw dev "$1" station dump 2>/dev/null | grep -c '^Station ' || true; }
+up=$(cut -d. -f1 /proc/uptime)
+# Temperatures by sensor type (zone numbering differs between kernels).
+pmic=0; cpu=0; gpu=0; modem=0
+for z in /sys/class/thermal/thermal_zone*; do
+  [ -r "$z/temp" ] || continue
+  t=$(num "$(cat "$z/temp" 2>/dev/null)")
+  case "$(cat "$z/type" 2>/dev/null)" in
+    pm8916-thermal) pmic=$t;;
+    cpu*-thermal) [ "$t" -gt "$cpu" ] && cpu=$t;;
+    gpu-thermal) gpu=$t;;
+    modem-thermal) modem=$t;;
+  esac
+done
+cool=0; coolMax=0
+for c in /sys/class/thermal/cooling_device*; do
+  case "$(cat "$c/type" 2>/dev/null)" in cpufreq-*) cool=$(readnum "$c/cur_state"); coolMax=$(readnum "$c/max_state"); break;; esac
+done
+set -- $(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{print t,a}' /proc/meminfo)
+mt=$1; ma=$2
+set -- $(head -1 /proc/stat); shift
+cpu_idle=$(($4+${5:-0}))
+cpu_total=0; for v in "$@"; do cpu_total=$((cpu_total+v)); done
+printf '{"uptime":%s,"temp":%s,"memTotal":%s,"memAvailable":%s,"cpuTotal":%s,"cpuIdle":%s,' "$(num "$up")" "$(pmic_temp)" "$(num "$mt")" "$(num "$ma")" "$cpu_total" "$cpu_idle"
+cores=$(grep -c '^processor' /proc/cpuinfo)
+printf '"cpuTemp":%s,"gpuTemp":%s,"modemTemp":%s,"throttle":%s,"throttleMax":%s,' "$cpu" "$gpu" "$modem" "$cool" "$coolMax"
+printf '"cores":%s,"freq":%s,"maxFreq":%s,' "$(num "$cores")" "$(readnum /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq)" "$(readnum /sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq)"
+ssid() { iw dev "$1" info 2>/dev/null | sed -n 's/^[[:space:]]*ssid //p' | head -1 | sed 's/[\\"]/\\&/g; s/[[:cntrl:]]//g'; }
+printf '"ssid0":"%s","ssid1":"%s",' "$(ssid wlan0)" "$(ssid wlan1)"
+printf '"mobileClients":%s,"homeClients":%s,' "$(num "$(stations wlan0)")" "$(num "$(stations wlan1)")"
+counter() { nft -j list counter inet fw4 "$1" 2>/dev/null | jsonfilter -e '@.nftables[*].counter.bytes' 2>/dev/null; }
+rx=$(counter status_4g_rx); tx=$(counter status_4g_tx)
+sig=$(mmcli -m any -K 2>/dev/null | awk -F ': *' '/modem.generic.signal-quality.value/{print $2;exit}')
+printf '"rx":%s,"tx":%s,"signal":%s,' "$(num "$rx")" "$(num "$tx")" "$(num "$sig")"
+for n in wwan0 sbdtun wlan0 wlan1; do
+  if [ "$n" = wwan0 ]; then if ip -4 addr show dev wwan0 2>/dev/null | grep -q "inet "; then b=true; else b=false; fi; elif [ -d "/sys/class/net/$n" ] && ip link show "$n" 2>/dev/null | grep -q "UP"; then b=true; else b=false; fi
+  printf '"%s":%s,' "$n" "$b"
+done
+for pair in route:9993 bridge:19993; do
+ n=${pair%:*}; port=${pair#*:}
+ if zerotier-cli -D/etc/zerotier-dongle/"$n" -p"$port" info 2>/dev/null | grep -q ' ONLINE'; then b=true; else b=false; fi
+ printf '"zt_%s":%s,' "$n" "$b"
+done
+printf '"proxy":%s}\n' "$(if pidof sing-box >/dev/null; then echo true; else echo false; fi)"

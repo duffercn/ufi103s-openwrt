@@ -1,0 +1,24 @@
+#!/bin/sh
+# Use home SIM operator, not visited network; never log subscriber identifiers.
+case "${1:-}" in
+    --operator) code="${2:-}" ;;
+    *)
+        device="${1:-any}"
+        code=
+        for attempt in 1 2 3 4 5; do
+            sim=$(mmcli --modem="$device" --timeout 5 -K 2>/dev/null | awk -F ' *: *' '$1 ~ /^modem.generic.sim[[:space:]]*$/{print $2;exit}')
+            case "$sim" in /org/freedesktop/ModemManager1/SIM/[0-9]*)
+                code=$(mmcli --sim="$sim" --timeout 5 -K 2>/dev/null | awk -F ' *: *' '$1 ~ /^sim.properties.operator-code[[:space:]]*$/{print $2;exit}')
+                ;;
+            esac
+            case "$code" in [0-9][0-9][0-9][0-9][0-9]) break;; esac
+            sleep 2
+        done
+        ;;
+esac
+case "$code" in
+    46003|46005|46011) printf '%s\n' ctnet ;;
+    46001|46006|46009) printf '%s\n' 3gnet ;;
+    46000|46002|46004|46007|46008) printf '%s\n' cmnet ;;
+    *) exit 1 ;;
+esac

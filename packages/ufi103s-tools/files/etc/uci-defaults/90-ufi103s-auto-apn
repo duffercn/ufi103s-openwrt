@@ -1,0 +1,22 @@
+#!/bin/sh
+# Insert the auto-APN hook into ModemManager's netifd proto handler (once).
+# Only active when network.<iface>.apn=auto; manual APNs are untouched.
+f=/lib/netifd/proto/modemmanager.sh
+[ -f "$f" ] || exit 0
+grep -q ufi103s-select-apn "$f" && exit 0
+[ "$(grep -c '^	# set initial eps bearer settings$' "$f")" = 1 ] || { logger -t auto-apn "anchor not found; hook not installed"; exit 0; }
+awk '
+/^\t# set initial eps bearer settings$/ {
+  print "\t# UFI103S: resolve explicit auto APN from the active SIM after enabling modem."
+  print "\tif [ \"${apn}\" = \"auto\" ]; then"
+  print "\t\tapn=$(/usr/sbin/ufi103s-select-apn \"${device}\") || {"
+  print "\t\t\techo \"Automatic APN: unknown SIM operator; set a manual APN\""
+  print "\t\t\tproto_notify_error \"${interface}\" AUTO_APN_UNKNOWN"
+  print "\t\t\treturn 1"
+  print "\t\t}"
+  print "\t\techo \"Automatic APN selected: ${apn}\""
+  print "\tfi"
+  print ""
+}
+{ print }' "$f" > "$f.new" && sh -n "$f.new" && cp "$f" "$f.before-auto-apn" && mv "$f.new" "$f"
+exit 0

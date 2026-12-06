@@ -13,6 +13,14 @@ if [ ! -f "$ATH_MK" ]; then
     exit 1
 fi
 
+# Experimental WCN3620 same-channel dual AP (scoped to UFI103S in the patch)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cp "$SCRIPT_DIR/stage2/450-wcn36xx-experimental-dual-ap.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/"
+# Verified functional fixes; omit temporary ACK/DXE diagnostic patches.
+cp "$SCRIPT_DIR/stage2/wcn36xx-ap-multicast-filter-fix.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/451-wcn36xx-ap-multicast-filter-fix.patch"
+cp "$SCRIPT_DIR/stage2/wcn36xx-ap-bss-update.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/452-wcn36xx-ap-bss-update.patch"
+cp "$SCRIPT_DIR/stage2/wcn36xx-ap-template-refresh.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/453-wcn36xx-ap-template-refresh.patch"
+
 if grep -q 'wcn36xx' "$ATH_MK"; then
     echo "mac80211 patches already applied, skipping"
     exit 0

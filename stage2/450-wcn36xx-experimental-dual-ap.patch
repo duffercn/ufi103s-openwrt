@@ -1,0 +1,39 @@
+--- a/drivers/net/wireless/ath/wcn36xx/main.c
++++ b/drivers/net/wireless/ath/wcn36xx/main.c
+@@ -1415,6 +1415,22 @@
+ 	vht_cap->vht_mcs.tx_mcs_map = vht_cap->vht_mcs.rx_mcs_map;
+ }
+ 
++/* Experimental: WCN3620 firmware reports two BSS contexts. Restrict to
++ * two AP interfaces on the same channel; this needs real hardware testing.
++ */
++static const struct ieee80211_iface_limit wcn3620_ap_limits[] = {
++	{ .max = 2, .types = BIT(NL80211_IFTYPE_AP) },
++};
++
++static const struct ieee80211_iface_combination wcn3620_ap_combinations[] = {
++	{
++		.limits = wcn3620_ap_limits,
++		.n_limits = ARRAY_SIZE(wcn3620_ap_limits),
++		.max_interfaces = 2,
++		.num_different_channels = 1,
++	},
++};
++
+ static int wcn36xx_init_ieee80211(struct wcn36xx *wcn)
+ {
+ 	static const u32 cipher_suites[] = {
+@@ -1437,6 +1453,13 @@
+ 		BIT(NL80211_IFTYPE_ADHOC) |
+ 		BIT(NL80211_IFTYPE_MESH_POINT);
+ 
++	if (wcn->rf_id == RF_IRIS_WCN3620 &&
++	    of_machine_is_compatible("qhyl,ufi103s")) {
++		wcn->hw->wiphy->iface_combinations = wcn3620_ap_combinations;
++		wcn->hw->wiphy->n_iface_combinations =
++			ARRAY_SIZE(wcn3620_ap_combinations);
++	}
++
+ 	wcn->hw->wiphy->bands[NL80211_BAND_2GHZ] = &wcn_band_2ghz;
+ 	if (wcn->rf_id != RF_IRIS_WCN3620)
+ 		wcn->hw->wiphy->bands[NL80211_BAND_5GHZ] = &wcn_band_5ghz;
