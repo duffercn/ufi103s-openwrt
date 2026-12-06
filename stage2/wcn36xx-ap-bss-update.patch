@@ -1,0 +1,50 @@
+--- a/drivers/net/wireless/ath/wcn36xx/main.c
++++ b/drivers/net/wireless/ath/wcn36xx/main.c
+@@ -935,18 +935,43 @@
+ 			    bss_conf->enable_beacon);
+ 
+ 		if (bss_conf->enable_beacon) {
++			bool ufi_ap = vif->type == NL80211_IFTYPE_AP &&
++				      wcn->rf_id == RF_IRIS_WCN3620 &&
++				      of_machine_is_compatible("qhyl,ufi103s");
++			u8 old_bss_index = vif_priv->bss_index;
++			bool update = ufi_ap &&
++				      old_bss_index != WCN36XX_HAL_BSS_INVALID_IDX;
++			int ret;
++
+ 			vif_priv->dtim_period = bss_conf->dtim_period;
+-			vif_priv->bss_index = WCN36XX_HAL_BSS_INVALID_IDX;
+-			wcn36xx_smd_config_bss(wcn, vif, NULL,
+-					       vif->addr, false);
++			/*
++			 * BSS_CHANGED_BEACON also describes template updates on an
++			 * already enabled AP. Keep the existing firmware BSS handle
++			 * in that case. CONFIG_BSS action=0 adds a new BSS, whereas
++			 * action=1 updates the existing entry for this BSSID.
++			 */
++			if (!update)
++				vif_priv->bss_index = WCN36XX_HAL_BSS_INVALID_IDX;
++			ret = wcn36xx_smd_config_bss(wcn, vif, NULL,
++						     vif->addr, update);
++			if (ufi_ap) {
++				wcn36xx_dbg(WCN36XX_DBG_HAL,
++					    "AP BSS config: update=%d old=%u new=%u ret=%d\n",
++					    update, old_bss_index, vif_priv->bss_index,
++					    ret);
++				if (ret)
++					goto out;
++			}
+ 			skb = ieee80211_beacon_get_tim(hw, vif, &tim_off,
+ 						       &tim_len, 0);
+ 			if (!skb) {
+ 				wcn36xx_err("failed to alloc beacon skb\n");
+ 				goto out;
+ 			}
+-			wcn36xx_smd_send_beacon(wcn, vif, skb, tim_off, 0);
++			ret = wcn36xx_smd_send_beacon(wcn, vif, skb, tim_off, 0);
+ 			dev_kfree_skb(skb);
++			if (ufi_ap && ret)
++				goto out;
+ 
+ 			if (vif->type == NL80211_IFTYPE_ADHOC ||
+ 			    vif->type == NL80211_IFTYPE_MESH_POINT)
