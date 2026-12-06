@@ -1,0 +1,86 @@
+--- a/drivers/remoteproc/qcom_sysmon.c
++++ b/drivers/remoteproc/qcom_sysmon.c
+@@ -8,6 +8,7 @@
+ #include <linux/slab.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
++#include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/platform_device.h>
+ #include <linux/remoteproc/qcom_rproc.h>
+@@ -41,6 +42,7 @@
+ 	struct completion ind_comp;
+ 	struct completion shutdown_comp;
+ 	struct completion ssctl_comp;
++	struct completion event_transport_ready;
+ 	struct mutex lock;
+ 
+ 	bool ssr_ack;
+@@ -446,6 +448,8 @@
+ 	svc->priv = sysmon;
+ 
+ 	complete(&sysmon->ssctl_comp);
++	if (svc->version == 2)
++		complete_all(&sysmon->event_transport_ready);
+ 
+ 	return 0;
+ }
+@@ -476,12 +480,33 @@
+ 		.ssr_event = SSCTL_SSR_EVENT_BEFORE_POWERUP
+ 	};
+ 
++	reinit_completion(&sysmon->event_transport_ready);
+ 	mutex_lock(&sysmon->state_lock);
+ 	sysmon->state = SSCTL_SSR_EVENT_BEFORE_POWERUP;
+ 	blocking_notifier_call_chain(&sysmon_notifiers, 0, (void *)&event);
+ 	mutex_unlock(&sysmon->state_lock);
+ 
+ 	return 0;
++}
++
++/*
++ * On UFI103S the modem sys_mon channel is established asynchronously.
++ * Before the existing startup replay, wait briefly for a real transport.
++ * No sysmon list or peer state locks are held while waiting.
++ */
++static void sysmon_wait_event_transport(struct qcom_sysmon *sysmon)
++{
++	if (!of_machine_is_compatible("qhyl,ufi103s") ||
++	    strcmp(sysmon->name, "modem") ||
++	    READ_ONCE(sysmon->ssctl_version) == 2 ||
++	    READ_ONCE(sysmon->ept))
++		return;
++
++	if (wait_for_completion_timeout(&sysmon->event_transport_ready,
++					msecs_to_jiffies(400)))
++		dev_info(sysmon->dev, "sysmon event transport ready before replay\n");
++	else
++		dev_info(sysmon->dev, "sysmon event transport still unavailable, normal replay fallback\n");
+ }
+ 
+ /**
+@@ -509,6 +534,8 @@
+ 	blocking_notifier_call_chain(&sysmon_notifiers, 0, (void *)&event);
+ 	mutex_unlock(&sysmon->state_lock);
+ 
++	sysmon_wait_event_transport(sysmon);
++
+ 	mutex_lock(&sysmon_lock);
+ 	list_for_each_entry(target, &sysmon_list, node) {
+ 		mutex_lock(&target->state_lock);
+@@ -642,6 +669,7 @@
+ 	init_completion(&sysmon->ind_comp);
+ 	init_completion(&sysmon->shutdown_comp);
+ 	init_completion(&sysmon->ssctl_comp);
++	init_completion(&sysmon->event_transport_ready);
+ 	mutex_init(&sysmon->lock);
+ 	mutex_init(&sysmon->state_lock);
+ 
+@@ -772,6 +800,7 @@
+ 
+ 	rpdev->ept->priv = sysmon;
+ 	sysmon->ept = rpdev->ept;
++	complete_all(&sysmon->event_transport_ready);
+ 
+ 	return 0;
+ }
