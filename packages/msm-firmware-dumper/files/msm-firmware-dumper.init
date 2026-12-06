@@ -23,16 +23,13 @@ start() {
 		return 1
 	fi
 
-    [ -f "$FLAG" ] && return 0
-	
-	logger -t "$NAME" "Starting firmware dump"
-	
-	if FLAG="$FLAG" $PROG; then
-		logger -t "$NAME" "Firmware dump successful, rebooting"
-		sleep 1
-		reboot
-	else
-		logger -t "$NAME" "Firmware dump FAILED"
-		return 1
-	fi
+	logger -t "$NAME" "Checking same-device firmware"
+	FLAG="$FLAG" "$PROG"
+	local rc=$?
+	case "$rc" in
+		0) logger -t "$NAME" "Verified firmware installed; rebooting once"; sleep 1; reboot ;;
+		10) return 0 ;;
+		78) logger -t "$NAME" "No stock firmware partitions; provision verified same-device files separately"; return 0 ;;
+		*) logger -t "$NAME" "Firmware verification/extraction failed; no reboot"; return 1 ;;
+	esac
 }

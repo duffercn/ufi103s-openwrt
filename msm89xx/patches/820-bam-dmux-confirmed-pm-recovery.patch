@@ -1,0 +1,370 @@
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -11,8 +11,10 @@
+ #include <linux/dmaengine.h>
+ #include <linux/if_arp.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/netdevice.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_runtime.h>
+@@ -68,8 +70,11 @@
+ struct bam_dmux {
+ 	struct device *dev;
+ 
+-	int pc_irq;
++	int pc_irq, pc_ack_irq;
++	int vote_ack_before, vote_result;
++	bool vote_enable, vote_pending;
+ 	bool pc_state, pc_ack_state;
++	struct mutex pc_lock; /* Serialize remote PC handling and timeout reconciliation */
+ 	struct qcom_smem_state *pc, *pc_ack;
+ 	u32 pc_mask, pc_ack_mask;
+ 	wait_queue_head_t pc_wait;
+@@ -95,16 +100,128 @@
+ 
+ static void bam_dmux_pc_vote(struct bam_dmux *dmux, bool enable)
+ {
++	bool ack_level = false;
++	int ret;
++
++	ret = irq_get_irqchip_state(dmux->pc_ack_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &ack_level);
++	dmux->vote_ack_before = ret ? ret : ack_level;
++	dmux->vote_enable = enable;
++	dmux->vote_pending = true;
+ 	reinit_completion(&dmux->pc_ack_completion);
+-	qcom_smem_state_update_bits(dmux->pc, dmux->pc_mask,
+-				    enable ? dmux->pc_mask : 0);
+-}
+-
+-static void bam_dmux_pc_ack(struct bam_dmux *dmux)
+-{
+-	qcom_smem_state_update_bits(dmux->pc_ack, dmux->pc_ack_mask,
+-				    dmux->pc_ack_state ? 0 : dmux->pc_ack_mask);
++	dmux->vote_result = qcom_smem_state_update_bits(dmux->pc, dmux->pc_mask,
++						       enable ? dmux->pc_mask : 0);
++}
++
++/*
++ * SMSM ACK is a toggle, not an assertion. An IRQ is a wakeup hint;
++ * a changed live level confirms the vote even when its IRQ was missed.
++ * Validate both down and up votes so a late interrupt cannot acknowledge
++ * the following vote by itself.
++ */
++static bool bam_dmux_ack_changed(struct bam_dmux *dmux)
++{
++	bool level = false;
++	int ret;
++
++	ret = irq_get_irqchip_state(dmux->pc_ack_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	return !ret && level != dmux->vote_ack_before;
++}
++
++static bool bam_dmux_reconcile_pc(struct bam_dmux *dmux, bool pending);
++
++static bool bam_dmux_wait_for_ack(struct bam_dmux *dmux)
++{
++	unsigned long deadline = jiffies + BAM_DMUX_REMOTE_TIMEOUT;
++	unsigned long now;
++	bool pc_level = false;
++	int ret;
++
++	/* Before the first vote, there is no outstanding ACK. */
++	if (!dmux->vote_pending)
++		return true;
++	if (dmux->vote_result)
++		return false;
++
++	/* Keep existing behavior on IRQ providers without level reads. */
++	if (dmux->vote_ack_before < 0) {
++		if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
++						 BAM_DMUX_REMOTE_TIMEOUT))
++			return false;
++		goto done;
++	}
++
++	/*
++	 * Retain normal IRQ ordering and the entire existing timeout.
++	 * If an unrelated late IRQ completes the wait, require the expected
++	 * level toggle before accepting it, then wait for the real ACK.
++	 */
++	for (;;) {
++		now = jiffies;
++		if (time_after_eq(now, deadline))
++			break;
++		if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
++						 deadline - now))
++			break;
++		if (bam_dmux_ack_changed(dmux))
++			goto done;
++		reinit_completion(&dmux->pc_ack_completion);
++	}
++
++	/*
++	 * A missed IRQ must not leave runtime PM permanently failed when the
++	 * remote has really acknowledged. Require the live PC level to match
++	 * the driver's cached state as well, or explicitly process a verified
++	 * PC transition using the corresponding real remote power level.
++	 */
++	if (!bam_dmux_ack_changed(dmux))
++		return false;
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &pc_level);
++	if (ret)
++		return false;
++	if (pc_level != READ_ONCE(dmux->pc_state) &&
++	    !bam_dmux_reconcile_pc(dmux, true))
++		return false;
++	dev_warn_ratelimited(dmux->dev,
++			     "BAM PM: ACK level confirmed after IRQ wait timed out (vote=%u)\n",
++			     dmux->vote_enable);
++done:
++	dmux->vote_pending = false;
++	return true;
++}
++
++/* Read-only evidence: distinguish a changed ACK pin from an absent toggle. */
++static void bam_dmux_log_ack_timeout(struct bam_dmux *dmux)
++{
++	bool ack_level = false, pc_level = false;
++	int ack_ret, pc_ret;
++
++	ack_ret = irq_get_irqchip_state(dmux->pc_ack_irq,
++				       IRQCHIP_STATE_LINE_LEVEL, &ack_level);
++	pc_ret = irq_get_irqchip_state(dmux->pc_irq,
++				      IRQCHIP_STATE_LINE_LEVEL, &pc_level);
++
++	dev_err(dmux->dev,
++		"BAM PM: vote=%u update_ret=%d ack_before=%d ack_now=%d pc_now=%d pc_cached=%u\n",
++		dmux->vote_enable, dmux->vote_result, dmux->vote_ack_before,
++		ack_ret ? ack_ret : ack_level, pc_ret ? pc_ret : pc_level,
++		READ_ONCE(dmux->pc_state));
++}
++
++static bool bam_dmux_pc_ack(struct bam_dmux *dmux)
++{
++	int ret;
++
++	ret = qcom_smem_state_update_bits(dmux->pc_ack, dmux->pc_ack_mask,
++					 dmux->pc_ack_state ? 0 : dmux->pc_ack_mask);
++	if (ret) {
++		dev_err(dmux->dev, "BAM PM: PC acknowledgment update failed: %d\n", ret);
++		return false;
++	}
+ 	dmux->pc_ack_state = !dmux->pc_ack_state;
++	return true;
+ }
+ 
+ static bool bam_dmux_skb_dma_map(struct bam_dmux_skb_dma *skb_dma,
+@@ -344,8 +461,10 @@
+ 		return NETDEV_TX_BUSY;
+ 
+ 	active = pm_runtime_get(dmux->dev);
+-	if (active < 0 && active != -EINPROGRESS)
++	if (active < 0 && active != -EINPROGRESS) {
++		dev_err_ratelimited(dmux->dev, "BAM PM: TX runtime get failed: %d\n", active);
+ 		goto drop;
++	}
+ 
+ 	ret = bam_dmux_tx_prepare_skb(bndev, skb);
+ 	if (ret)
+@@ -673,26 +792,91 @@
+ 	bam_dmux_free_skbs(dmux->rx_skbs, DMA_FROM_DEVICE);
+ }
+ 
+-static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
+-{
+-	struct bam_dmux *dmux = data;
+-	bool new_state = !dmux->pc_state;
++/* pc_lock held: only acknowledge a real transition, once. */
++static bool bam_dmux_handle_pc(struct bam_dmux *dmux, bool new_state)
++{
++	if (new_state == dmux->pc_state)
++		return true;
+ 
+ 	dev_dbg(dmux->dev, "pc: %u\n", new_state);
+ 
+ 	if (new_state) {
+-		if (bam_dmux_power_on(dmux))
+-			bam_dmux_pc_ack(dmux);
+-		else
++		if (!bam_dmux_power_on(dmux) || !bam_dmux_pc_ack(dmux)) {
+ 			bam_dmux_power_off(dmux);
++			return false;
++		}
+ 	} else {
+ 		bam_dmux_power_off(dmux);
+-		bam_dmux_pc_ack(dmux);
+-	}
+-
+-	dmux->pc_state = new_state;
++		if (!bam_dmux_pc_ack(dmux))
++			return false;
++	}
++
++	WRITE_ONCE(dmux->pc_state, new_state);
+ 	wake_up_all(&dmux->pc_wait);
+-
++	return true;
++}
++
++/*
++ * ACK and PC are separate SMSM signals. Both can arrive without their
++ * IRQs. Only reconcile the actual PC level matching the successful
++ * host vote and a real ACK toggle. During runtime resume no TX user
++ * has yet acquired a successful runtime PM reference.
++ *
++ * pending=false is used only after the up ACK has already been
++ * accepted, during the subsequent wait for PC to become active.
++ */
++static bool bam_dmux_reconcile_pc(struct bam_dmux *dmux, bool pending)
++{
++	bool level, expected, ok = false;
++	int ret;
++
++	mutex_lock(&dmux->pc_lock);
++	if ((pending && !dmux->vote_pending) || dmux->vote_result ||
++	    dmux->vote_ack_before < 0 || !bam_dmux_ack_changed(dmux))
++		goto out;
++	expected = dmux->vote_enable;
++	if (!pending && !expected)
++		goto out;
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	if (ret || level != expected)
++		goto out;
++
++	if (dmux->pc_state != expected) {
++		/* Do not allocate a second set of channels on an up edge. */
++		if (expected && (dmux->rx || dmux->tx))
++			goto out;
++		if (!bam_dmux_handle_pc(dmux, expected))
++			goto out;
++		dev_warn_ratelimited(dmux->dev,
++				     "BAM PM: reconciled missed PC %s transition\n",
++				     expected ? "up" : "down");
++	}
++	/* Do not accept a new remote transition or a failed DMA setup. */
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	ok = !ret && level == expected && dmux->pc_state == expected &&
++	     (expected ? !!dmux->rx : (!dmux->rx && !dmux->tx)) &&
++	     bam_dmux_ack_changed(dmux);
++out:
++	mutex_unlock(&dmux->pc_lock);
++	return ok;
++}
++
++static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
++{
++	struct bam_dmux *dmux = data;
++	bool level;
++	int ret;
++
++	mutex_lock(&dmux->pc_lock);
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	if (!ret)
++		bam_dmux_handle_pc(dmux, level);
++	else
++		dev_warn_ratelimited(dmux->dev, "BAM PM: unable to read PC IRQ level: %d\n", ret);
++	mutex_unlock(&dmux->pc_lock);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -723,29 +907,36 @@
+ 	dev_dbg(dev, "runtime resume\n");
+ 
+ 	/* Wait until previous power down was acked */
+-	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+-					 BAM_DMUX_REMOTE_TIMEOUT))
++	if (!bam_dmux_wait_for_ack(dmux)) {
++		dev_err(dev, "BAM PM: previous power-down acknowledgment timed out\n");
++		bam_dmux_log_ack_timeout(dmux);
+ 		return -ETIMEDOUT;
++	}
+ 
+ 	/* Vote for power state */
+ 	bam_dmux_pc_vote(dmux, true);
+ 
+ 	/* Wait for ack */
+-	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+-					 BAM_DMUX_REMOTE_TIMEOUT)) {
++	if (!bam_dmux_wait_for_ack(dmux)) {
++		dev_err(dev, "BAM PM: modem power-up acknowledgment timed out\n");
++		bam_dmux_log_ack_timeout(dmux);
+ 		bam_dmux_pc_vote(dmux, false);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+ 	/* Wait until we're up */
+ 	if (!wait_event_timeout(dmux->pc_wait, dmux->pc_state,
+-				BAM_DMUX_REMOTE_TIMEOUT)) {
++				BAM_DMUX_REMOTE_TIMEOUT) &&
++	    !bam_dmux_reconcile_pc(dmux, false)) {
++		dev_err(dev, "BAM PM: modem power state did not become active\n");
++		bam_dmux_log_ack_timeout(dmux);
+ 		bam_dmux_pc_vote(dmux, false);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+ 	/* Ensure that we actually initialized successfully */
+ 	if (!dmux->rx) {
++		dev_err(dev, "BAM PM: modem active but RX channel unavailable\n");
+ 		bam_dmux_pc_vote(dmux, false);
+ 		return -ENXIO;
+ 	}
+@@ -771,6 +962,7 @@
+ 	struct bam_dmux *dmux;
+ 	int ret, pc_ack_irq, i;
+ 	unsigned int bit;
++	bool pc_level;
+ 
+ 	dmux = devm_kzalloc(dev, sizeof(*dmux), GFP_KERNEL);
+ 	if (!dmux)
+@@ -786,6 +978,7 @@
+ 	pc_ack_irq = platform_get_irq_byname(pdev, "pc-ack");
+ 	if (pc_ack_irq < 0)
+ 		return pc_ack_irq;
++	dmux->pc_ack_irq = pc_ack_irq;
+ 
+ 	dmux->pc = devm_qcom_smem_state_get(dev, "pc", &bit);
+ 	if (IS_ERR(dmux->pc))
+@@ -799,6 +992,7 @@
+ 				     "Failed to get pc-ack state\n");
+ 	dmux->pc_ack_mask = BIT(bit);
+ 
++	mutex_init(&dmux->pc_lock);
+ 	init_waitqueue_head(&dmux->pc_wait);
+ 	init_completion(&dmux->pc_ack_completion);
+ 	complete_all(&dmux->pc_ack_completion);
+@@ -830,18 +1024,15 @@
+ 	if (ret)
+ 		goto err_disable_pm;
+ 
++	/* Serialize initial sampling with the threaded PC IRQ. */
++	mutex_lock(&dmux->pc_lock);
+ 	ret = irq_get_irqchip_state(dmux->pc_irq, IRQCHIP_STATE_LINE_LEVEL,
+-				    &dmux->pc_state);
++				    &pc_level);
++	if (!ret)
++		bam_dmux_handle_pc(dmux, pc_level);
++	mutex_unlock(&dmux->pc_lock);
+ 	if (ret)
+ 		goto err_disable_pm;
+-
+-	/* Check if remote finished initialization before us */
+-	if (dmux->pc_state) {
+-		if (bam_dmux_power_on(dmux))
+-			bam_dmux_pc_ack(dmux);
+-		else
+-			bam_dmux_power_off(dmux);
+-	}
+ 
+ 	return 0;
+ 
