@@ -24,11 +24,11 @@
 +		if (ctl->skb) {
 +			ctrl = READ_ONCE(ctl->desc->ctrl);
 +			pending++;
-+			if (ctrl & WCN36XX_DXE_CTRL_VLD)
++			if (ctrl & WCN36xx_DXE_CTRL_VLD)
 +				hw_owned++;
 +			else
 +				done++;
-+			if (ctrl & WCN36XX_DXE_CTRL_EOP)
++			if (ctrl & WCN36xx_DXE_CTRL_EOP)
 +				eop++;
 +		}
 +		ctl = ctl->next->next;
@@ -38,7 +38,7 @@
 +
 +	wcn36xx_warn("DXE flush %s: pending=%u valid=%u done=%u eop=%u tail_valid=%u\n",
 +		     name, pending, hw_owned, done, eop,
-+		     !!(tail_ctrl & WCN36XX_DXE_CTRL_VLD));
++		     !!(tail_ctrl & WCN36xx_DXE_CTRL_VLD));
 +}
 +
  int wcn36xx_dxe_tx_flush(struct wcn36xx *wcn)

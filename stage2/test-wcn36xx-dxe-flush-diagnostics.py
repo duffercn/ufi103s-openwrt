@@ -17,8 +17,8 @@ with tempfile.TemporaryDirectory() as td:
 #include <stdio.h>
 #include <string.h>
 typedef uint32_t u32;
-#define WCN36XX_DXE_CTRL_VLD 1u
-#define WCN36XX_DXE_CTRL_EOP 2u
+#define WCN36xx_DXE_CTRL_VLD 1u
+#define WCN36xx_DXE_CTRL_EOP 2u
 #define READ_ONCE(x) (x)
 static int held;
 #define spin_lock_irqsave(lock,flags) do { (void)(lock); (flags)=0; assert(!held);held=1; } while(0)
