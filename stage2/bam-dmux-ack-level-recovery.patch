@@ -1,0 +1,118 @@
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -11,6 +11,7 @@
+ #include <linux/dmaengine.h>
+ #include <linux/if_arp.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/netdevice.h>
+@@ -70,7 +71,7 @@
+ 
+ 	int pc_irq, pc_ack_irq;
+ 	int vote_ack_before, vote_result;
+-	bool vote_enable;
++	bool vote_enable, vote_pending;
+ 	bool pc_state, pc_ack_state;
+ 	struct qcom_smem_state *pc, *pc_ack;
+ 	u32 pc_mask, pc_ack_mask;
+@@ -104,11 +105,70 @@
+ 				    IRQCHIP_STATE_LINE_LEVEL, &ack_level);
+ 	dmux->vote_ack_before = ret ? ret : ack_level;
+ 	dmux->vote_enable = enable;
++	dmux->vote_pending = true;
+ 	reinit_completion(&dmux->pc_ack_completion);
+ 	dmux->vote_result = qcom_smem_state_update_bits(dmux->pc, dmux->pc_mask,
+ 						       enable ? dmux->pc_mask : 0);
+ }
+ 
++/*
++ * SMSM ACK is a toggle, not an assertion. An IRQ is a wakeup hint;
++ * a changed live level confirms the vote even when its IRQ was missed.
++ * Validate both down and up votes so a late interrupt cannot acknowledge
++ * the following vote by itself.
++ */
++static bool bam_dmux_ack_changed(struct bam_dmux *dmux)
++{
++	bool level = false;
++	int ret;
++
++	ret = irq_get_irqchip_state(dmux->pc_ack_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	return !ret && level != dmux->vote_ack_before;
++}
++
++static bool bam_dmux_wait_for_ack(struct bam_dmux *dmux)
++{
++	unsigned long deadline = jiffies + BAM_DMUX_REMOTE_TIMEOUT;
++	unsigned long now, remaining;
++
++	/* Before the first vote, there is no outstanding ACK. */
++	if (!dmux->vote_pending)
++		return true;
++	if (dmux->vote_result)
++		return false;
++
++	/* Keep existing behavior on IRQ providers without level reads. */
++	if (dmux->vote_ack_before < 0) {
++		if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
++						 BAM_DMUX_REMOTE_TIMEOUT))
++			return false;
++		goto done;
++	}
++
++	for (;;) {
++		if (bam_dmux_ack_changed(dmux)) {
++			if (!completion_done(&dmux->pc_ack_completion))
++				dev_warn_ratelimited(dmux->dev,
++					"BAM PM: ACK level changed without IRQ completion (vote=%u)\n",
++					dmux->vote_enable);
++			break;
++		}
++		now = jiffies;
++		if (time_after_eq(now, deadline))
++			return false;
++
++		/* Sleep, polling only while an outstanding vote needs an ACK. */
++		remaining = deadline - now;
++		wait_event_timeout(dmux->pc_wait, bam_dmux_ack_changed(dmux),
++				   min_t(unsigned long, remaining,
++					 msecs_to_jiffies(50)));
++	}
++done:
++	dmux->vote_pending = false;
++	return true;
++}
++
+ /* Read-only evidence: distinguish a changed ACK pin from an absent toggle. */
+ static void bam_dmux_log_ack_timeout(struct bam_dmux *dmux)
+ {
+@@ -731,6 +791,7 @@
+ 
+ 	dev_dbg(dmux->dev, "pc ack\n");
+ 	complete_all(&dmux->pc_ack_completion);
++	wake_up_all(&dmux->pc_wait);
+ 
+ 	return IRQ_HANDLED;
+ }
+@@ -752,8 +813,7 @@
+ 	dev_dbg(dev, "runtime resume\n");
+ 
+ 	/* Wait until previous power down was acked */
+-	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+-					 BAM_DMUX_REMOTE_TIMEOUT)) {
++	if (!bam_dmux_wait_for_ack(dmux)) {
+ 		dev_err(dev, "BAM PM: previous power-down acknowledgment timed out\n");
+ 		bam_dmux_log_ack_timeout(dmux);
+ 		return -ETIMEDOUT;
+@@ -763,8 +823,7 @@
+ 	bam_dmux_pc_vote(dmux, true);
+ 
+ 	/* Wait for ack */
+-	if (!wait_for_completion_timeout(&dmux->pc_ack_completion,
+-					 BAM_DMUX_REMOTE_TIMEOUT)) {
++	if (!bam_dmux_wait_for_ack(dmux)) {
+ 		dev_err(dev, "BAM PM: modem power-up acknowledgment timed out\n");
+ 		bam_dmux_log_ack_timeout(dmux);
+ 		bam_dmux_pc_vote(dmux, false);
