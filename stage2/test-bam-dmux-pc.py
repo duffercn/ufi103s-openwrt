@@ -29,7 +29,7 @@ struct bam_dmux {
     unsigned pc_ack_mask;
 };
 static unsigned long jiffies, toggle_at, irq_at;
-static bool initial_level, pc_level, fail_pc_read, fail_ack_read, fail_ack_write;
+static bool initial_level, pc_level, fail_pc_read, fail_ack_read, fail_ack_write, fail_power_on;
 static int warnings, off, on, acked;
 static int irq_get_irqchip_state(int irq, int type, bool *level) {
     (void)type;
@@ -54,7 +54,7 @@ static void bam_dmux_power_off(struct bam_dmux *d) {
     assert(d->pc_lock); ++off; d->rx=d->tx=NULL;
 }
 static bool bam_dmux_power_on(struct bam_dmux *d) {
-    assert(d->pc_lock); ++on; d->rx=d; return true;
+    assert(d->pc_lock); ++on; if (fail_power_on) return false; d->rx=d; return true;
 }
 static int qcom_smem_state_update_bits(void *state, unsigned mask, unsigned val) {
     (void)state; assert(mask==1); assert(val==0 || val==1);
@@ -65,7 +65,7 @@ static int qcom_smem_state_update_bits(void *state, unsigned mask, unsigned val)
 suffix = r'''
 static struct bam_dmux reset(void) {
     jiffies=0; toggle_at=15; irq_at=ULONG_MAX; initial_level=true;
-    pc_level=false; fail_pc_read=fail_ack_read=fail_ack_write=false;
+    pc_level=false; fail_pc_read=fail_ack_read=fail_ack_write=fail_power_on=false;
     warnings=off=on=acked=0;
     return (struct bam_dmux){.vote_pending=true,.vote_ack_before=true,
         .pc_ack_irq=1,.pc_irq=2,.pc_state=true,.rx=(void*)1,.tx=(void*)2,.pc_ack_mask=1};
@@ -107,6 +107,38 @@ int main(void) {
     puts("15 PC reconciliation and IRQ checks passed");
 }
 '''
+if "static bool bam_dmux_reconcile_pc(" in src:
+    suffix = suffix.replace('    puts("15 PC reconciliation and IRQ checks passed");', r''' 
+    /* Exact observed mirror case: up ACK 0->1, real PC high, cached low. */
+    d=reset(); d.vote_enable=true; initial_level=false; d.vote_ack_before=false;
+    pc_level=true; d.pc_state=false; d.rx=d.tx=NULL;
+    assert(bam_dmux_wait_for_ack(&d) && !d.vote_pending && d.pc_state && d.rx);
+    assert(on==1 && acked==1 && off==0);
+    assert(bam_dmux_pc_irq(2,&d)==IRQ_HANDLED && on==1 && acked==1);
+    d=reset(); d.vote_enable=true; pc_level=true; d.pc_state=false; d.rx=d.tx=NULL;
+    fail_power_on=true;
+    assert(!bam_dmux_wait_for_ack(&d) && d.vote_pending && !d.pc_state && !d.rx && !acked);
+    d=reset(); d.vote_enable=true; pc_level=true; d.pc_state=false; d.rx=d.tx=NULL;
+    fail_ack_write=true;
+    assert(!bam_dmux_wait_for_ack(&d) && !d.pc_state && !d.rx && !acked);
+    d=reset(); d.vote_enable=true; pc_level=true; d.pc_state=false;
+    assert(!bam_dmux_wait_for_ack(&d) && !on && !acked); /* duplicate channels */
+    d=reset(); d.vote_enable=false; pc_level=true; d.pc_state=false; d.rx=d.tx=NULL;
+    assert(!bam_dmux_wait_for_ack(&d) && !on && !acked); /* mismatched vote */
+    d=reset(); d.vote_enable=true; pc_level=true; d.pc_state=false; d.rx=d.tx=NULL;
+    toggle_at=ULONG_MAX;
+    assert(!bam_dmux_wait_for_ack(&d) && !on && !acked);
+    d=reset(); d.vote_enable=true; pc_level=false; d.pc_state=false; d.rx=d.tx=NULL;
+    irq_at=10; toggle_at=10;
+    assert(bam_dmux_wait_for_ack(&d) && !d.vote_pending && !d.pc_state);
+    pc_level=true; /* ACK IRQ arrived, subsequent PC IRQ did not */
+    assert(bam_dmux_reconcile_pc(&d,false) && d.pc_state && d.rx && on==1 && acked==1);
+    assert(bam_dmux_pc_irq(2,&d)==IRQ_HANDLED && on==1 && acked==1);
+    d=reset(); d.vote_enable=false; pc_level=false; d.vote_pending=false;
+    jiffies=20; /* no post-ACK down recovery interface */
+    assert(!bam_dmux_reconcile_pc(&d,false) && !off && !acked);
+    puts("23 PC reconciliation and IRQ checks passed");
+''')
 with tempfile.TemporaryDirectory() as tmp:
     c = Path(tmp, "test.c")
     exe = Path(tmp, "test")
