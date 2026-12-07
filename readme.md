@@ -4,30 +4,37 @@
 
 A community OpenWrt port for the QHYL UFI103S USB 4G dongle, based on [hkfuertes/msm8916-openwrt](https://github.com/hkfuertes/msm8916-openwrt). The goal is a practical cellular router with reliable Wi-Fi, independent USB management and thermal protection.
 
-[中文简介及安装须知](#中文简介) · [Original project documentation](README.upstream.md) · [Firmware pairing discussion](https://github.com/akbar-npj/msm8916-openwrt/issues/184) · [Driver observations](https://github.com/akbar-npj/msm8916-openwrt/issues/185)
+[简体中文](README.zh-CN.md) · [Original project documentation](README.upstream.md) · [Firmware pairing discussion](https://github.com/akbar-npj/msm8916-openwrt/issues/184) · [Driver observations](https://github.com/akbar-npj/msm8916-openwrt/issues/185)
+
+## What this fork improves
+
+The original MSM8916 port provides the foundation. This branch adds UFI103S support and addresses concrete problems discovered during real hardware use.
+
+| Area | Problem addressed | Improvement in this fork |
+| --- | --- | --- |
+| UFI103S board support | The original build does not target this board | Board device tree, kernel configuration and `diffconfig_ufi103s` |
+| LTE stability | Runtime PM can fail when the modem's ACK or power-control state changes without a corresponding observed interrupt | [BAM-DMUX recovery](msm89xx/patches/820-bam-dmux-confirmed-pm-recovery.patch) reconciles confirmed hardware state while preserving normal autosuspend |
+| Modem startup | Initial sysmon event replay can happen before the transport is ready | [Bounded transport readiness wait](msm89xx/patches/821-sysmon-ufi103s-event-transport-ready.patch), without accepting false acknowledgements |
+| Wi-Fi | The original driver does not expose two concurrent APs on WCN3620; AP updates can repeat inappropriate firmware commands | Optional same-channel dual AP support, multicast command guard, BSS handle preservation and beacon-template-only refresh |
+| Thermal protection | TSENS initialization can fail, leaving CPU temperature unavailable to thermal policy | [TSENS probe handling](msm89xx/patches/810-thermal-qcom-tsens-deferred-probe-diagnostics.patch), CPU frequency limits and an independent thermal guard |
+| Firmware provisioning | A wrong partition assumption or incomplete dump can leave a mixed or invalid firmware set | [Firmware extraction checks](packages/msm-firmware-dumper/) and matching same-device modem/WLAN/calibration requirements; no successful marker for incomplete extraction |
+| Storage and installation | Guessed overlay partition formatting is unsafe on different layouts | Journaled ext4 overlay, no unattended formatting of guessed partitions, and no UFI103S whole-disk flasher artifacts |
+| User-facing tools | A router needs local monitoring and practical network setup | Status page, automatic APN selection, IPv4 policy routing/TUN, optional sing-box and ZeroTier |
+
+These are downstream changes, not claims that every defect affects every MSM8916 board. Dual AP is experimental; single AP is recommended by default. The existing upstream BAM-DMUX work must be reviewed before submitting a competing patch.
 
 ## Hardware and features
 
-| Item | Status |
+| Item | Details |
 | --- | --- |
 | Target | QHYL UFI103S, MSM8916, WCN3620, board compatible `qhyl,ufi103s` |
-| LTE and USB management | Verified on one physical unit; ModemManager, CDC NCM and independent LAN management |
-| Wi-Fi | Single AP recommended; experimental two APs on the same channel, opt-in |
+| LTE / management | ModemManager, CDC NCM and independent LAN management |
+| Wi-Fi | 2.4 GHz, single AP or optional two APs on the same channel |
 | Storage | SquashFS with journaled ext4 overlay on the compatible community layout |
-| Networking | TUN, optional sing-box and ZeroTier; personal networks are not included |
-| Thermal management | TSENS probe handling, CPU frequency limits and independent thermal guard |
+| Networking | Optional sing-box and ZeroTier; personal networks are not included |
+| Thermal management | TSENS, CPU frequency limits and independent thermal guard |
 
-The tested unit had 512 MB RAM and 3,909,091,328 bytes of eMMC. Verify the actual board revision and storage size before installing; similar-looking MSM8916 dongles are not interchangeable.
-
-### Changes in this fork
-
-- UFI103S device tree, target configuration and standard utility package.
-- BAM-DMUX power-state reconciliation and a bounded qcom_sysmon startup transport readiness fix.
-- WCN3620 same-channel dual AP capability, AP multicast guard, BSS handle and beacon template lifecycle changes.
-- TSENS probe handling, firmware extraction completeness checks, and protection against assumed partition numbering.
-- No automatic whole-disk flashing artifacts for UFI103S. The build produces boot, system and sysupgrade images.
-
-These changes are downstream candidates, not claims that every issue occurs on all boards or on current mainline Linux. Some diagnostics in `stage2/` are optional and are not integrated in the standard build.
+The tested unit had 512 MB RAM and 3,909,091,328 bytes of eMMC. Verify the actual board revision and storage size before installing; similar-looking dongles are not interchangeable.
 
 ## Build from source
 
@@ -61,7 +68,7 @@ Output: `bin/targets/msm89xx/msm8916/` in the checkout. Verify the generated che
 5. After a verified boot, configure the SIM/APN, LAN/DHCP, a single Wi-Fi AP and USB management. Generate independent credentials and ZeroTier identities. Add optional network functionality only after baseline verification.
 6. Verify the installed boot/rootfs, loaded driver versions, 4G data, Wi-Fi client DHCP/DNS and Internet access, USB/SSH, temperature protection, restart and cold boot.
 
-**Installation gate:** a full standard build and offline artifact checks passed, but two later attempts to install the freshly rebuilt image did not actually write the partitions. The previously verified same-device system was restored and ran for nearly six hours without a reboot or observed BAM/WCN/coexistence errors. The fresh installation/upgrade method still needs separate validation. Do not treat an image check or successful command exit as proof that an upgrade was written. Do not use the standard build for an unattended upgrade yet.
+**Installation gate:** the updated standard source builds successfully and passes offline artifact checks; several stability changes were verified on physical hardware. The latest complete fresh-install/upgrade path has not passed hardware acceptance. Do not treat an image check or command exit as proof that an upgrade was written, or use the standard build for an unattended upgrade yet.
 
 ## Firmware and device identity
 
@@ -79,14 +86,6 @@ Only the first layer is published here. The standard image intentionally exclude
 - Independent physical-device observations and proposed repair directions are recorded in [#184](https://github.com/akbar-npj/msm8916-openwrt/issues/184) and [#185](https://github.com/akbar-npj/msm8916-openwrt/issues/185).
 - A single unit is not evidence of universal hardware compatibility. Please report the actual board revision, software versions and sanitized observations. Do not share private configuration, identities, calibration blobs or whole-device dumps.
 - Keep an independent management path available; do not rely only on a VPN tunnel. Do not disable temperature protection.
-
-## 中文简介
-
-这是针对 **QHYL UFI103S（MSM8916 / WCN3620）** 的 OpenWrt 开源移植分支，基于 OpenWrt 25.12.6 和 Linux 6.12.112。主要工作包括基带电源握手、Sysmon 启动时序、无线 AP 管理、温控和固件配套检查。双 AP 是可选实验功能，普通使用推荐单 AP。
-
-**从零安装顺序：** 鉴定设备并独立备份原厂数据 → 建立适配的社区启动基线 → 准备 OpenWrt 并供给同一台原厂设备的正确基带、无线及校准文件 → 配置 4G、Wi-Fi、USB 管理 → 实机验收。
-
-本仓库公开的是通用源码，不包含原厂私有固件、射频校准或个人 Wi-Fi、代理、ZeroTier 配置。同型号另一台设备仍需独立保留原厂数据。当前完整通用构建已通过离线校验，但新版现场安装还没有完成验收，**不要直接无人值守刷机**。已验证的旧组合在一台实机上稳定运行近六小时；继续欢迎其他同型号硬件的验证反馈。
 
 ## Credits
 
