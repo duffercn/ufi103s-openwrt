@@ -1,193 +1,93 @@
-![OpenWrt logo](https://raw.githubusercontent.com/openwrt/openwrt/refs/heads/main/include/logo.png)
+# OpenWrt for QHYL UFI103S (MSM8916)
 
-Modern OpenWrt build targeting MSM8916 devices with full modem, USB gadget, and WiFi support.
+**Downstream hardware port · OpenWrt 25.12.6 / Linux 6.12.112 · Development candidate**
 
-## Table of Contents
+A community OpenWrt port for the QHYL UFI103S USB 4G dongle, based on [hkfuertes/msm8916-openwrt](https://github.com/hkfuertes/msm8916-openwrt). The goal is a practical cellular router with reliable Wi-Fi, independent USB management and thermal protection.
 
-- [About OpenWrt](#about-openwrt)
-- [Supported Devices](#supported-devices)
-- [Features](#features)
-- [Prerequisites](#prerequisites)
-- [Building](#building)
-- [Installation](#installation)
-  - [Flashing from OEM Firmware](#flashing-from-oem-firmware)
-  - [Accessing Boot Modes](#accessing-boot-modes)
-- [Troubleshooting](#troubleshooting)
-  - [No Network / Modem Stuck at Searching](#no-network--modem-stuck-at-searching)
-- [Roadmap](#roadmap)
-- [Credits](#credits)
+[中文简介及安装须知](#中文简介) · [Original project documentation](README.upstream.md) · [Firmware pairing discussion](https://github.com/akbar-npj/msm8916-openwrt/issues/184) · [Driver observations](https://github.com/akbar-npj/msm8916-openwrt/issues/185)
 
----
+## Hardware and features
 
-## About OpenWrt
+| Item | Status |
+| --- | --- |
+| Target | QHYL UFI103S, MSM8916, WCN3620, board compatible `qhyl,ufi103s` |
+| LTE and USB management | Verified on one physical unit; ModemManager, CDC NCM and independent LAN management |
+| Wi-Fi | Single AP recommended; experimental two APs on the same channel, opt-in |
+| Storage | SquashFS with journaled ext4 overlay on the compatible community layout |
+| Networking | TUN, optional sing-box and ZeroTier; personal networks are not included |
+| Thermal management | TSENS probe handling, CPU frequency limits and independent thermal guard |
 
-OpenWrt Project is a Linux operating system targeting embedded devices. Instead of trying to create a single, static firmware, OpenWrt provides a fully writable filesystem with package management. This frees you from the application selection and configuration provided by the vendor and allows you to customize the device through the use of packages to suit any application.
+The tested unit had 512 MB RAM and 3,909,091,328 bytes of eMMC. Verify the actual board revision and storage size before installing; similar-looking MSM8916 dongles are not interchangeable.
 
-## Supported Devices
+### Changes in this fork
 
-All devices use the Qualcomm MSM8916 SoC with 384 MB RAM and 4 GB eMMC.
+- UFI103S device tree, target configuration and standard utility package.
+- BAM-DMUX power-state reconciliation and a bounded qcom_sysmon startup transport readiness fix.
+- WCN3620 same-channel dual AP capability, AP multicast guard, BSS handle and beacon template lifecycle changes.
+- TSENS probe handling, firmware extraction completeness checks, and protection against assumed partition numbering.
+- No automatic whole-disk flashing artifacts for UFI103S. The build produces boot, system and sysupgrade images.
 
-- **UZ801v3** (`yiming-uz801v3`) -- USB dongle form factor.
-- **UF02** (`generic-uf02`) -- USB dongle form factor, most likely with only asian bands. Can be somewhat changed via QPST and the `qcn` file from UZ801.
+These changes are downstream candidates, not claims that every issue occurs on all boards or on current mainline Linux. Some diagnostics in `stage2/` are optional and are not integrated in the standard build.
 
-MF68E and M9S device support has been moved to the [TBR](TBR/readme.md) directory for reference. See that README for re-integration instructions.
+## Build from source
 
-## Features
+Requirements: Linux, Docker with Compose, sufficient disk space and Internet access.
 
-### Working Components
-- **Modem**: Fully functional with cellular connectivity
-  - ModemManager Rx/Tx stats not displayed in LuCI (known issue)
-- **WiFi**: Complete wireless support
-- **USB Gadget Modes**: NCM, RNDIS, Mass Storage, ACM Shell
-  - Configure via [UCI](packages/uci-usb-gadget/readme.md) or LuCI app
-- **VPN Ready**: TUN driver and WireGuard pre-installed
-- **LED Control**: Managed via `hotplug.d` scripts (sysfs-based, no extra packages)
-
-### Storage & Recovery
-- **SquashFS Root**: Compressed root filesystem
-- **OverlayFS**: ext4 overlay partition for user data (formatted automatically via preinit)
-- **Factory Reset**: `firstboot` mechanism enabled
-
-### Additional Packages
-- **Tailscale**: LuCI app available as standalone package (APK and IPK)
-
-## Prerequisites
-
-- Docker installed on your system
-- Basic knowledge of Linux command line
-- For flashing: [edl tool](https://github.com/bkerler/edl)
-
-## Building
-
-### GitHub Actions (release builds)
-
-GHA workflows automatically resolve the **latest OpenWrt 25.12.x** tag. Trigger manually from the Actions tab:
-
-- **Build firmware**: `build.yml` — select a device (`uz801`, `uf02`, or `all`)
-- **Build packages**: `build-package.yml` — builds `luci-app-tailscale`, `uci-usb-gadget`, and `luci-app-usb-gadget` in APK and IPK formats
-
-### Local (snapshot builds)
-
-1. Build the environment (defaults to OpenWrt `main`/snapshot):
-```
-cd devenv
-docker compose build builder
-```
-
-2. Enter and build:
-```
+```sh
+git clone --branch ufi103s-production https://github.com/duffercn/msm8916-openwrt.git
+cd msm8916-openwrt/devenv
+OPENWRT_VERSION=v25.12.6 docker compose build builder
 docker compose run --rm builder
-cp /repo/diffconfig_uz801 .config
+```
+
+Inside the builder:
+
+```sh
+cp /repo/diffconfig_ufi103s .config
 make defconfig
-make -j$(nproc)
+make -j"$(nproc)"
 ```
 
-To build a specific release locally:
-```
-OPENWRT_VERSION=v24.10.2 docker compose build builder --no-cache
-```
+Output: `bin/targets/msm89xx/msm8916/` in the checkout. Verify the generated checksums and board metadata before use. The tested full build used OpenWrt `64900e756efa667774214f9c6b17c113222e01f7` with the [recorded feed revisions](docs/ufi103s-feeds.buildinfo). The Docker workflow may fetch newer feed revisions unless explicitly pinned.
 
-> **Supported versions:** OpenWrt 25.12.x and current snapshots (kernel 6.12). OpenWrt 24.10.x (kernel 6.6) compiles but does not boot — the Makefile supports it via `KERNEL_FOR_24` (currently commented out) if someone wants to investigate further.
+**This repository currently publishes source, not a field-validated universal ready-to-flash binary release.**
 
-## Installation
+## Installation checklist (new device)
 
-### Flashing from OEM Firmware
+1. Verify the actual hardware. Back up the **same physical device's** complete original eMMC, partition layout, modem, persist and radio calibration data; verify checksums and recovery access before writing anything.
+2. Establish the compatible UFI103S Linux boot chain and layout using the matching [UFI103S Debian v2.2.0 reference](https://github.com/maomomo-eth/ufi103s-debian/releases/tag/v2.2.0). Establish independent USB management before migrating to OpenWrt.
+3. Prepare a matching OpenWrt boot/rootfs image. Check actual GPT labels and capacity; never assume a partition number or use another board's complete flashing script. Use a journaled overlay and preserve a rollback path.
+4. Provision the matching original modem firmware, WLAN firmware and WLAN calibration from that device's backup into its host filesystem. Verify the complete set before starting the radios.
+5. After a verified boot, configure the SIM/APN, LAN/DHCP, a single Wi-Fi AP and USB management. Generate independent credentials and ZeroTier identities. Add optional network functionality only after baseline verification.
+6. Verify the installed boot/rootfs, loaded driver versions, 4G data, Wi-Fi client DHCP/DNS and Internet access, USB/SSH, temperature protection, restart and cold boot.
 
-1. **Install EDL tool**: https://github.com/bkerler/edl
-2. **Enter EDL mode**:
-   - **UZ801v3**: See [PostmarketOS wiki guide](https://wiki.postmarketos.org/wiki/Zhihe_series_LTE_dongles_(generic-zhihe)#How_to_enter_flash_mode)
+**Installation gate:** a full standard build and offline artifact checks passed, but two later attempts to install the freshly rebuilt image did not actually write the partitions. The previously verified same-device system was restored and ran for nearly six hours without a reboot or observed BAM/WCN/coexistence errors. The fresh installation/upgrade method still needs separate validation. Do not treat an image check or successful command exit as proof that an upgrade was written. Do not use the standard build for an unattended upgrade yet.
 
-3. **Backup original firmware**:
-   ```
-   edl rf backup.bin
-   ```
+## Firmware and device identity
 
-4. **Flash OpenWrt**:
-   ```
-   ./openwrt-msm89xx-msm8916-*-flash.sh
-   ```
+The software is organized into three independent layers:
 
-   > The script flashes entirely via EDL (no fastboot step). It automatically backs up radio partitions, writes the new GPT, firmware, boot and rootfs, and restores the backed-up partitions.
+1. **Shared OpenWrt system:** source, device support, drivers and generic tools.
+2. **Original device firmware:** the matching MPSS/modem, WCNSS/WLAN and WLAN calibration files supplied from that particular unit's original backup.
+3. **Personal configuration:** passwords, network identifiers, SSH and VPN identities, proxy configuration and other device-specific settings.
 
-### Accessing Boot Modes
+Only the first layer is published here. The standard image intentionally excludes proprietary stock firmware and radio calibration. Even units of the same model can differ in firmware revisions and device-specific data. Never clone another unit's calibration or identities. In particular, do not mix WLAN firmware/calibration from a community image with an incompatible stock modem firmware.
 
-#### UZ801v3
-- **Fastboot mode**: Insert device while holding the button
-- **EDL mode**: Boot to fastboot first, then execute: `fastboot oem reboot-edl`
+## Testing and contribution
 
-#### UF02
-- **Fastboot mode**:
-  - From OEM: `adb reboot bootloader`.
-  - From OpenWrt: Enter `edl` and erase boot partition (`edl e boot`).
-- **EDL mode**:
-  - From OEM: `adb reboot bootloader`, flash `lk2nd` aboot. Reboot pressing the button.
-  - From OpenWrt: Insert device while holding the button.
+- Local build and offline artifact validation passed on the pinned source baseline.
+- Independent physical-device observations and proposed repair directions are recorded in [#184](https://github.com/akbar-npj/msm8916-openwrt/issues/184) and [#185](https://github.com/akbar-npj/msm8916-openwrt/issues/185).
+- A single unit is not evidence of universal hardware compatibility. Please report the actual board revision, software versions and sanitized observations. Do not share private configuration, identities, calibration blobs or whole-device dumps.
+- Keep an independent management path available; do not rely only on a VPN tunnel. Do not disable temperature protection.
 
-## Troubleshooting
+## 中文简介
 
-### No Network / Modem Stuck at Searching
+这是针对 **QHYL UFI103S（MSM8916 / WCN3620）** 的 OpenWrt 开源移植分支，基于 OpenWrt 25.12.6 和 Linux 6.12.112。主要工作包括基带电源握手、Sysmon 启动时序、无线 AP 管理、温控和固件配套检查。双 AP 是可选实验功能，普通使用推荐单 AP。
 
-The modem requires region-specific MCFG configuration files.
+**从零安装顺序：** 鉴定设备并独立备份原厂数据 → 建立适配的社区启动基线 → 准备 OpenWrt 并供给同一台原厂设备的正确基带、无线及校准文件 → 配置 4G、Wi-Fi、USB 管理 → 实机验收。
 
-#### Extract MCFG from Your Firmware
-
-1. **Dump modem partition**:
-   ```
-   edl r modem modem.bin
-   ```
-
-2. **Mount and navigate**:
-   ```
-   # Mount modem.bin (it's a standard Linux image)
-   cd image/modem_pr/mcfg/configs/mcfg_sw/generic/
-   ```
-
-3. **Select your region**:
-   - `APAC` - Asia Pacific
-   - `CHINA` - China
-   - `COMMON` - Generic/fallback
-   - `EU` - Europe
-   - `NA` - North America
-   - `SA` - South America
-   - `SEA` - South East Asia
-
-4. **Locate your carrier's MCFG**: Navigate to your telco's folder and find `mcfg_sw.mbn`. If your carrier isn't listed, use a generic configuration from the `common` folder.
-
-#### Apply the Configuration
-
-**Transfer to device** (capitalization matters!):
-   ```
-   scp -O mcfg_sw.mbn root@192.168.1.1:/lib/firmware/MCFG_SW.MBN
-   # ... and reboot the device ...
-   ```
-
-## Roadmap
-
-- [ ] Custom package server for msm89xx/msm8916
-  - Note: Target-specific modules may require building from source via `make menuconfig`
-  - The target-specific APK feed is automatically removed on first boot (msm89xx is not on downloads.openwrt.org)
-- [ ] Investigate `lpac` for eSIM support
-- [x] Memory expansion: `kmod-zram` + `zram-swap` enabled on all devices
+本仓库公开的是通用源码，不包含原厂私有固件、射频校准或个人 Wi-Fi、代理、ZeroTier 配置。同型号另一台设备仍需独立保留原厂数据。当前完整通用构建已通过离线校验，但新版现场安装还没有完成验收，**不要直接无人值守刷机**。已验证的旧组合在一台实机上稳定运行近六小时；继续欢迎其他同型号硬件的验证反馈。
 
 ## Credits
 
-- **[@ghosthgy](https://github.com/ghosthgy/openwrt-msm8916)** - Initial project foundation
-- **[@lkiuyu](https://github.com/lkiuyu/immortalwrt)** - MSM8916 support, patches, and OpenStick feeds
-- **[@Mio-sha512](https://github.com/Mio-sha512/OpenStick-Builder)** - USB gadget and firmware loader concepts
-- **[@AlienWolfX](https://github.com/AlienWolfX/UZ801-USB_MODEM/wiki/Troubleshooting)** - Carrier policy troubleshooting guide
-- **[@gw826943555](https://github.com/gw826943555/luci-app-tailscale) & [@asvow](https://github.com/asvow)** - Tailscale LuCI application
-
-## UFI103S experimental downstream port
-
-This fork includes a downstream QHYL UFI103S / MSM8916 target developed on OpenWrt 25.12.6 (Linux 6.12.112). This is a hardware-tested development candidate, **not an upstream-supported release**.
-
-- Device tree and target configuration for QHYL UFI103S; Qualcomm TSENS probe handling.
-- BAM-DMUX power-state reconciliation and qcom_sysmon startup transport readiness changes; see the related [hardware observations](https://github.com/akbar-npj/msm8916-openwrt/issues/185). Existing upstream BAM-DMUX work must be reviewed before upstreaming.
-- Experimental same-channel dual AP support for WCN3620, including BSS and beacon lifecycle handling. A single AP is the recommended default; dual AP is opt-in and still requires longer real-hardware testing.
-- Firmware extraction safeguards and journal-preserving overlay handling. See [firmware pairing and extraction notes](https://github.com/akbar-npj/msm8916-openwrt/issues/184).
-
-The production patches are integrated through the target and `apply_patches.sh`; additional diagnostic files in `stage2/` are optional, not enabled by the standard build. The source snapshot used for the full local offline-validated build is recorded as 4c47f2b in the development repository. For a matching build, use OpenWrt v25.12.6, copy `diffconfig_ufi103s` to `.config`, run `make defconfig` and build with the existing Docker workflow. UFI103S output is limited to boot/system/sysupgrade; **do not use other boards' whole-disk flash scripts or guessed partition numbers**.
-
-The standard image intentionally excludes proprietary modem/WLAN firmware and per-device calibration: obtain and verify the appropriate matching files from the **same physical device's original backup** before provisioning. Do not copy another device's radio calibration, identity or entire storage image. Keep bootloader/partition layout and device-specific configurations separate. No private configuration or stock firmware blobs are distributed in this source fork.
-
-A full standard build and offline inspection passed; the prior same-device private image has been used on hardware. A clean installation of this exact production build and long-term/multi-device validation are still in progress. Please treat it as a development candidate rather than an unattended upgrade.
+Based on [hkfuertes/msm8916-openwrt](https://github.com/hkfuertes/msm8916-openwrt), with thanks to the OpenWrt, OpenStick and MSM8916 community and the [UFI103S Debian project](https://github.com/maomomo-eth/ufi103s-debian). Original attribution, other board documentation and project references remain in [README.upstream.md](README.upstream.md).
