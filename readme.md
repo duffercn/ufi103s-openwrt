@@ -41,8 +41,8 @@ The tested unit had 512 MB RAM and 3,909,091,328 bytes of eMMC. Verify the actua
 Requirements: Linux, Docker with Compose, sufficient disk space and Internet access.
 
 ```sh
-git clone --branch ufi103s-production https://github.com/duffercn/msm8916-openwrt.git
-cd msm8916-openwrt/devenv
+git clone --branch ufi103s-production https://github.com/duffercn/ufi103s-openwrt.git
+cd ufi103s-openwrt/devenv
 OPENWRT_VERSION=v25.12.6 docker compose build builder
 docker compose run --rm builder
 ```

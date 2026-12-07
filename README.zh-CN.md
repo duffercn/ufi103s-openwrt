@@ -41,8 +41,8 @@
 Linux 主机安装 Docker 和 Compose，准备足够磁盘空间及网络：
 
 ```sh
-git clone --branch ufi103s-production https://github.com/duffercn/msm8916-openwrt.git
-cd msm8916-openwrt/devenv
+git clone --branch ufi103s-production https://github.com/duffercn/ufi103s-openwrt.git
+cd ufi103s-openwrt/devenv
 OPENWRT_VERSION=v25.12.6 docker compose build builder
 docker compose run --rm builder
 ```
