@@ -1,0 +1,79 @@
+From: Data Dongle maintenance
+Subject: [PATCH] thermal: qcom: tsens: keep ADC thresholds outside the rounding band
+
+get_temp_common() reports ADC codes rounded to the nearest whole degree,
+while tsens_set_trips() programmed thresholds at the exact degree.  When
+the reported temperature equals an edge of the trip window, the level
+up/low interrupt stays asserted although the thermal core sees neither a
+new temperature nor a new window (Linux 6.12 skips set_trips() when the
+window is unchanged), so the threshold is never re-armed and the IRQ
+thread runs continuously.
+
+On MSM8916 (QHYL UFI103S) this consumed ~78% of one CPU core at 8k-20k
+interrupts/s around 73/75/83/85 C.  Place ADC thresholds 0.6 C outside
+the requested window so a hardware violation always corresponds to a
+reported temperature outside [low, high].  Thresholds move by < 1 C.
+
+Applies on top of 810-thermal-qcom-tsens-deferred-probe-diagnostics.patch.
+Verified on device: boot f731c1b9..., steady-state TSENS IRQ 0/s.
+
+--- a/drivers/thermal/qcom/tsens.c
++++ b/drivers/thermal/qcom/tsens.c
+@@ -7,6 +7,7 @@
+ #include <linux/debugfs.h>
+ #include <linux/err.h>
+ #include <linux/io.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/nvmem-consumer.h>
+ #include <linux/of.h>
+@@ -431,6 +432,33 @@
+ 	return temp / 100;
+ }
+ 
++/*
++ * get_temp_common() reports ADC codes rounded to the nearest whole degree,
++ * while degc_to_code() programs a threshold at the exact degree.  A sensor
++ * whose reported temperature equals an edge of the trip window can therefore
++ * keep a level threshold violated although the thermal core sees neither a
++ * new temperature nor a new window, so set_trips() is never called to re-arm
++ * it and the IRQ thread runs continuously.  Keep ADC thresholds outside that
++ * rounding band: a hardware violation then always means the reported
++ * temperature has left [low, high] and the core reprograms the window.
++ */
++#define TSENS_ADC_ROUND_MARGIN_MC	600
++
++static u32 tsens_mC_to_code_bound(const struct tsens_sensor *s, int temp,
++				  bool round_up)
++{
++	s64 num = (s64)temp * s->slope + (s64)s->offset * 1000;
++	s64 den = (s64)SLOPE_FACTOR * 1000;
++	s64 code = div64_s64(num, den);
++
++	if (round_up && code * den < num)
++		code++;
++	else if (!round_up && code * den > num)
++		code--;
++
++	return clamp_t(s64, code, THRESHOLD_MIN_ADC_CODE, THRESHOLD_MAX_ADC_CODE);
++}
++
+ static inline enum tsens_ver tsens_version(struct tsens_priv *priv)
+ {
+ 	return priv->feat->ver_major;
+@@ -783,6 +811,15 @@
+ 	high_val = tsens_mC_to_hw(s, cl_high);
+ 	low_val  = tsens_mC_to_hw(s, cl_low);
+ 
++	if (priv->feat->adc) {
++		if (cl_high < priv->feat->trip_max_temp)
++			high_val = tsens_mC_to_code_bound(s,
++					cl_high + TSENS_ADC_ROUND_MARGIN_MC, true);
++		if (cl_low > priv->feat->trip_min_temp)
++			low_val = tsens_mC_to_code_bound(s,
++					cl_low - TSENS_ADC_ROUND_MARGIN_MC, false);
++	}
++
+ 	spin_lock_irqsave(&priv->ul_lock, flags);
+ 
+ 	tsens_read_irq_state(priv, hw_id, s, &d);
