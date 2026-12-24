@@ -25,6 +25,9 @@ snapshot() {
 }
 
 [ -f $D/enabled ] || exit 0
+# Only relevant right after boot; a manual service restart later must not
+# produce a bogus "no ims PDN" snapshot.
+[ "$(up)" -lt "$LIMIT" ] || exit 0
 since=
 tried=
 end=$LIMIT

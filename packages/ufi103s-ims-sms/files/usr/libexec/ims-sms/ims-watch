@@ -1,0 +1,78 @@
+#!/bin/sh
+# Runtime IMS watchdog for SMS over IMS (UFI103S).
+#
+# The boot-time ims-reg-watch only covers startup.  If the modem re-registers
+# while running (e.g. a brief network-side detach/attach) the IMS PDN can be
+# lost and IMS stays "not registered" -- SMS is unavailable until someone
+# restarts something.  This daemon watches for that and recovers:
+#   stage 1: restart imsdcm-lite (QMI 770 server) -> re-establishes IMS PDN
+#   stage 2: if still unregistered, reconnect 4G once (ifup modem)
+#   stage 3: if still unregistered, hold for a long cooldown, then retry
+# It never runs while the boot-time regwatch is still active.
+L=/usr/libexec/ims-sms
+D=/etc/ims-sms
+[ -f $D/enabled ] || exit 0
+
+GRACE=${IMS_WATCH_GRACE:-60}
+INTERVAL=${IMS_WATCH_INTERVAL:-30}
+COOLDOWN=${IMS_WATCH_COOLDOWN:-900}
+START_AFTER=${IMS_WATCH_START:-180}
+BOOT=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+
+up() { cut -d. -f1 /proc/uptime; }
+log() { logger -t ims-watch "$*"; echo "$(date '+%F %T') boot=$BOOT up=$(up) $*" >> $D/log; }
+registered() { $L/qmi-raw /dev/wwan0qmi0 0x21 0x20 2>/dev/null | grep -A2 'type   = 0x10' | grep -q 'value  = 01'; }
+data_connected() { mmcli -m any -K 2>/dev/null | grep -q '^modem.generic.state *: connected$'; }
+pdn_up() { grep -q '^HANDLE=' /tmp/ims-pdn.state 2>/dev/null; }
+
+snapshot() {
+	f=$D/noreg-$(date +%Y%m%d-%H%M%S)-runtime-$BOOT.log
+	{ echo "# $1"; logread; } > $f 2>/dev/null
+	# keep the 3 newest snapshots
+	ls -t $D/noreg-*.log 2>/dev/null | sed 1,3d | while read -r o; do rm -f "$o"; done
+	log "snapshot $f"
+}
+
+since=
+stage=0
+hold_until=0
+while :; do
+	sleep $INTERVAL
+	[ "$(up)" -ge "$START_AFTER" ] || continue
+	# let the boot-time watch finish its own grace/reconnect logic first
+	pgrep -f "$L/ims-reg-watch" >/dev/null 2>&1 && continue
+	if registered; then
+		[ "$stage" != 0 ] && log "IMS registered again"
+		since=
+		stage=0
+		continue
+	fi
+	if ! pdn_up || ! data_connected; then
+		since=
+		continue
+	fi
+	[ -n "$since" ] || since=$(up)
+	[ "$(up)" -ge "$hold_until" ] || continue
+	[ $(( $(up) - since )) -ge "$GRACE" ] || continue
+	case $stage in
+	0)
+		snapshot "runtime: not registered ${GRACE}s with PDN+4G up"
+		log "not registered ${GRACE}s at runtime: restarting imsdcm-lite"
+		kill $(pgrep -f "^/usr/sbin/imsdcm-lite serve") 2>/dev/null
+		stage=1
+		since=
+		;;
+	1)
+		log "still not registered after imsdcm-lite restart: reconnecting 4G once"
+		ifup modem
+		stage=2
+		since=
+		;;
+	*)
+		log "still not registered after reconnect: holding ${COOLDOWN}s before next attempt"
+		hold_until=$(( $(up) + COOLDOWN ))
+		stage=0
+		since=
+		;;
+	esac
+done

@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ufi103s-ims-sms
 PKG_VERSION:=1.0
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-only GPL-2.0-or-later
 
 include $(INCLUDE_DIR)/package.mk
@@ -52,7 +52,7 @@ define Package/ufi103s-ims-sms/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/diag-sip $(1)/usr/sbin/ims-diag-sip
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/qmi-raw $(1)/usr/libexec/ims-sms/
 	chmod 755 $(1)/usr/sbin/ims-sms-setup $(1)/usr/libexec/ims-sms/ims-pdn $(1)/usr/libexec/ims-sms/ims-profile-flags \
-		$(1)/usr/libexec/ims-sms/ims-flags-keeper $(1)/usr/libexec/ims-sms/ims-reg-watch $(1)/etc/init.d/ims-dcm-lite $(1)/etc/init.d/ims-sms-setup $(1)/www-status/cgi-bin/sms
+		$(1)/usr/libexec/ims-sms/ims-flags-keeper $(1)/usr/libexec/ims-sms/ims-reg-watch $(1)/usr/libexec/ims-sms/ims-watch $(1)/etc/init.d/ims-dcm-lite $(1)/etc/init.d/ims-sms-setup $(1)/www-status/cgi-bin/sms
 endef
 
 $(eval $(call BuildPackage,ufi103s-ims-sms))
