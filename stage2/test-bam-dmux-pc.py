@@ -81,8 +81,8 @@ int main(void) {
     assert(bam_dmux_pc_irq(2,&d)==IRQ_HANDLED && on==1 && acked==2);
     d=reset(); d.vote_enable=true; /* never release for power-up vote */
     assert(!bam_dmux_wait_for_ack(&d) && off==0 && acked==0);
-    d=reset(); toggle_at=ULONG_MAX;
-    assert(!bam_dmux_wait_for_ack(&d) && !off && !acked);
+    d=reset(); toggle_at=ULONG_MAX; /* no ACK toggle: real PC low, cached high */
+    assert(!bam_dmux_wait_for_ack(&d) && !d.pc_state && !d.rx && !d.tx && off==1 && acked==1);
     d=reset(); fail_pc_read=true;
     assert(!bam_dmux_wait_for_ack(&d) && !off && !acked);
     d=reset(); fail_ack_read=true;
@@ -137,7 +137,20 @@ if "static bool bam_dmux_reconcile_pc(" in src:
     d=reset(); d.vote_enable=false; pc_level=false; d.vote_pending=false;
     jiffies=20; /* no post-ACK down recovery interface */
     assert(!bam_dmux_reconcile_pc(&d,false) && !off && !acked);
-    puts("23 PC reconciliation and IRQ checks passed");
+    /* Exact observed case: up ACK never toggles (0->0), real PC low, cached high. */
+    d=reset(); d.vote_enable=true; initial_level=false; d.vote_ack_before=false;
+    toggle_at=ULONG_MAX; pc_level=false;
+    assert(!bam_dmux_wait_for_ack(&d) && !d.pc_state && !d.rx && !d.tx && off==1 && acked==1);
+    /* A stuck ACK with a consistent pin must not tear anything down. */
+    d=reset(); d.vote_enable=true; initial_level=false; d.vote_ack_before=false;
+    toggle_at=ULONG_MAX; pc_level=true;
+    assert(!bam_dmux_wait_for_ack(&d) && d.pc_state && off==0 && acked==0);
+    /* Stuck ACK with the remote really up: never allocate channels unacknowledged. */
+    d=reset(); d.vote_enable=true; initial_level=false; d.vote_ack_before=false;
+    toggle_at=ULONG_MAX; pc_level=true; d.pc_state=false; d.rx=d.tx=NULL;
+    assert(!bam_dmux_wait_for_ack(&d) && !d.pc_state && !d.rx && !on && !acked);
+    puts("26 PC reconciliation and IRQ checks passed");
+
 ''')
 with tempfile.TemporaryDirectory() as tmp:
     c = Path(tmp, "test.c")

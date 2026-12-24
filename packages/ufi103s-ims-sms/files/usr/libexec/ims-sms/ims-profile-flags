@@ -1,0 +1,12 @@
+#!/bin/sh
+# Set IMCN=1 and PCSCF-via-PCO=1 on the 3GPP "ims" profile (WDS 0x28) and
+# verify by read-back (WDS 0x2b). WDS lives on the SMD QMI port on MSM8916,
+# not on QRTR, so this goes through qmi-raw (libqmi + qmi-proxy).
+D=$(dirname "$0"); Q=$D/qmi-raw; DEV=/dev/wwan0qmi0
+idx=${1:-4}; sel=$(printf '0x01=00%02x' "$idx")
+get() { $Q $DEV 1 0x2b $sel 2>/dev/null | grep -E '  type|  value' | grep -A1 "(0x$1)" | sed -n 's/.*value *= *//p'; }
+[ "$(get 14)" = "69:6D:73" ] || { echo "profile $idx is not APN ims"; exit 2; }
+[ "$(get 22)" = 01 ] && [ "$(get 1f)" = 01 ] && { echo "profile $idx IMCN=1 PCO=1 (already)"; exit 0; }
+$Q $DEV 1 0x28 $sel 0x1f=01 0x22=01 >/dev/null 2>&1
+[ "$(get 22)" = 01 ] && [ "$(get 1f)" = 01 ] && { echo "profile $idx IMCN=1 PCO=1 set"; exit 0; }
+echo "profile $idx flags failed: IMCN=$(get 22) PCO=$(get 1f)"; exit 1

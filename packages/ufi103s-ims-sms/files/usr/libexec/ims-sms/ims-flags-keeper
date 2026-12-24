@@ -1,0 +1,15 @@
+#!/bin/sh
+# Keep IMCN=1 / PCSCF-via-PCO=1 on the 3GPP "ims" profile: poll every second
+# until the first success after boot, then re-check every 120 s (the modem can
+# drop the flags after a restart).
+D=$(dirname "$0")
+prof() { cat /etc/ims-sms/profile 2>/dev/null || echo 4; }
+i=0; ok=; last=
+while :; do
+	if [ -c /dev/wwan0qmi0 ]; then
+		out=$($D/ims-profile-flags "$(prof)" 2>&1); rc=$?
+		case "$out" in *already*) ;; *) [ "$out" != "$last" ] && logger -t ims-sms "$out"; last=$out;; esac
+		[ $rc = 0 ] && [ -z "$ok" ] && { logger -t ims-sms "profile $(prof) flags ok after ${i}s"; ok=1; }
+	fi
+	if [ -n "$ok" ]; then sleep 120; else sleep 1; i=$((i+1)); fi
+done

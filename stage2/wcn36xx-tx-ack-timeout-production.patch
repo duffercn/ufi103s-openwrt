@@ -1,0 +1,18 @@
+wcn36xx: wait longer for the firmware TX status
+
+On a congested 2.4 GHz channel the WCN3620 firmware reports the status of a
+tracked frame 140-240 ms after DMA completion. The 100 ms timer then reports a
+false no-ACK to mac80211 and hostapd rejects the following association.
+Functional part of wcn36xx-tx-ack-timeout.patch, without its diagnostics.
+
+--- a/drivers/net/wireless/ath/wcn36xx/dxe.c
++++ b/drivers/net/wireless/ath/wcn36xx/dxe.c
+@@ -429,7 +429,7 @@
+ 					if (WARN_ON(wcn->tx_ack_skb))
+ 						ieee80211_free_txskb(wcn->hw, wcn->tx_ack_skb);
+ 					wcn->tx_ack_skb = ctl->skb; /* Tracking ref */
+-					mod_timer(&wcn->tx_ack_timer, jiffies + HZ / 10);
++					mod_timer(&wcn->tx_ack_timer, jiffies + HZ / 2);
+ 					spin_unlock(&wcn->dxe_lock);
+ 				}
+ 				/* do not free, ownership transferred to mac80211 status cb */

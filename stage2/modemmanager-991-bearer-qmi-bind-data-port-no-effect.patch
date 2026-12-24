@@ -1,0 +1,22 @@
+--- a/src/mm-bearer-qmi.c
++++ b/src/mm-bearer-qmi.c
+@@ -1621,9 +1621,16 @@
+             return;
+         }
+ 
+-        g_prefix_error (&error, "Couldn't bind data port: ");
+-        complete_connect (task, NULL, error);
+-        return;
++        /* The WDS client is kept across connections; some firmware (e.g.
++         * MSM8916 MPSS.DPM.1.0) reports NoEffect when it is still bound to
++         * this same port from the previous connection. Nothing left to do. */
++        if (!g_error_matches (error, QMI_PROTOCOL_ERROR, QMI_PROTOCOL_ERROR_NO_EFFECT)) {
++            g_prefix_error (&error, "Couldn't bind data port: ");
++            complete_connect (task, NULL, error);
++            return;
++        }
++        mm_obj_dbg (ctx->self, "data port already bound");
++        g_clear_error (&error);
+     }
+ 
+     /* Keep on */

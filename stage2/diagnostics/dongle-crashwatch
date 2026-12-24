@@ -1,0 +1,44 @@
+#!/bin/sh
+# Persistent high-rate log to debug silent resets: kernel messages + ~2.3 s samples, synced each sample.
+# v2: per-boot PM8916 PON/POFF reason registers, USBIN/VSYS min/max voltage between samples.
+D=/root/dongle-diagnostics/crashwatch
+mkdir -p $D
+B=$(cat /proc/sys/kernel/random/boot_id | cut -c1-8)
+ls -1t $D/*.log 2>/dev/null | tail -n +41 | xargs -r rm -f
+T=$(date +%m%d-%H%M%S)
+K=$D/$T-$B-kmsg.log
+S=$D/$T-$B-sample.log
+P=$D/pon-history.txt
+ADC=$(grep -l "adc@3100" /sys/bus/iio/devices/iio:device*/name 2>/dev/null | head -1); ADC=${ADC%/name}
+vch() { for c in $ADC/in_voltage*_label; do [ "$(cat $c)" = "$1" ] && echo ${c%_label}_input; done; }
+VU=$(vch USBIN); VS=$(vch VSYS)
+
+# PM8916 PON block @0x800 (SID0). 0x808 PON_REASON1, 0x80a WARM_RESET_REASON1,
+# 0x80c POFF_REASON1, 0x80d POFF_REASON2, 0x80e SOFT_RESET_REASON1. Read-only.
+grep -q " /sys/kernel/debug " /proc/mounts || mount -t debugfs none /sys/kernel/debug 2>/dev/null
+R=/sys/kernel/debug/regmap/0-00/registers
+if [ -r $R ]; then
+  pon=$(dd if=$R bs=9 skip=$((0x808)) count=8 2>/dev/null | awk '{sub(":","",$1); printf "%s=%s ", $1, $2}')
+  echo "$(date '+%F %T') boot=$B $pon usbin=$(cat $VU 2>/dev/null) vsys=$(cat $VS 2>/dev/null)" >> $P
+  sync $P 2>/dev/null
+fi
+
+cat /dev/kmsg > $K &
+CP=$!
+trap 'kill $CP 2>/dev/null; exit 0' TERM INT HUP
+while :; do
+  for i in 1 2 3; do
+    umin=9999999 umax=0 smin=9999999 smax=0
+    for j in 1 2; do
+      u=$(cat $VU 2>/dev/null || echo 0); s=$(cat $VS 2>/dev/null || echo 0)
+      [ $u -lt $umin ] && umin=$u; [ $u -gt $umax ] && umax=$u
+      [ $s -lt $smin ] && smin=$s; [ $s -gt $smax ] && smax=$s
+      sleep 1   # busybox sleep has no fractions here
+    done
+    t=""; for z in /sys/class/thermal/thermal_zone*; do t="$t $(cat $z/temp)"; done
+    zt=$(top -bn1 | awk "/zerotier-one/{s=s\" \"\$7} END{print s}")
+    echo "$(date +%T) up=$(cut -d" " -f1 /proc/uptime) load=$(cut -d" " -f1-3 /proc/loadavg) memfree=$(awk "/MemAvailable/{print \$2}" /proc/meminfo) t=$t sta=$(iw dev wlan0 station dump 2>/dev/null | grep -c Station) zt%=$zt usb=$((umin/1000))-$((umax/1000)) vsys=$((smin/1000))-$((smax/1000)) uart=$(tail -1 /proc/tty/driver/msm_serial 2>/dev/null | grep -o "rx:[0-9]* brk:[0-9]*" | tr " " ,)" >> $S
+    sync $K $S 2>/dev/null || sync
+  done
+  [ $(wc -c < $K) -lt 3000000 ] || : > $K
+done

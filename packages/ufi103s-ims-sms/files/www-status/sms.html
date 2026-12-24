@@ -1,0 +1,21 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>短信</title>
+<style>:root{font-family:system-ui,-apple-system,sans-serif;color:#e8edf4;background:#10151f;line-height:1.5}body{margin:0}main{max-width:760px;margin:auto;padding:24px 16px}h1{font-size:24px;margin:0 0 4px}small{color:#9ba9bb;font-size:13px}a{color:#70b9ff}.top{display:flex;justify-content:space-between;align-items:flex-end;gap:10px}.m{background:#1a2230;border:1px solid #293446;border-radius:13px;padding:14px;margin:12px 0}.h{display:flex;justify-content:space-between;gap:10px;color:#9ba9bb;font-size:13px}.t{white-space:pre-wrap;word-break:break-word;margin-top:6px;font-size:16px}.code{color:#64d8a0;font-weight:650}button{background:#273749;color:#e8edf4;border:1px solid #3a4a60;border-radius:8px;padding:5px 11px;font-size:13px;cursor:pointer}button.del{color:#ffad85;border-color:#5a3a33;background:#2a1f22}.f{display:flex;justify-content:flex-end;margin-top:8px}input,textarea{width:100%;box-sizing:border-box;background:#10151f;color:#e8edf4;border:1px solid #3a4a60;border-radius:8px;padding:8px;font-size:15px;margin-top:8px;font-family:inherit}textarea{resize:vertical;min-height:60px}</style></head>
+<body><main><small><a href="/">← 状态</a></small><div class="top"><div><h1>短信</h1><small id="st">加载中…</small></div><button class="del" id="clr">一键清空</button></div>
+<div class="m"><div class="h"><span>发送短信</span></div><input id="num" type="tel" inputmode="tel" placeholder="号码，如 13800138000"><textarea id="txt" placeholder="内容"></textarea><div class="f"><button id="snd">发送</button></div></div>
+<div id="list"></div>
+<small>每 15 秒刷新 · 仅本机热点/USB 可访问 · 删除不可恢复（同时从 SIM 卡删除）</small></main><script>
+const L=document.getElementById('list'),S=document.getElementById('st');
+function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
+async function post(b){const r=await fetch('/cgi-bin/sms',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:b});return r.json()}
+async function load(){try{const r=await fetch('/cgi-bin/sms',{cache:'no-store'});const d=await r.json();
+const a=(d.sms||[]).map(x=>{const s=(x.d||{}).sms||{};return{id:x.id,n:(s.content||{}).number||'',t:(s.content||{}).text||'',ts:(s.properties||{}).timestamp||'',st:(s.properties||{}).state||''}});
+a.sort((p,q)=>q.ts.localeCompare(p.ts));L.replaceChildren();
+for(const m of a){const b=el('div','m'),h=el('div','h');h.append(el('span','',m.n+(m.st==='sent'?' · 已发送':'')),el('span','',m.ts.replace('T',' ')));
+const t=el('div','t',m.t);const c=m.t.match(/(验证码|校验码|动态码|code)[^0-9]{0,8}([0-9]{4,8})/i);b.append(h);if(c)b.append(el('div','code','验证码 '+c[2]));b.append(t);
+const f=el('div','f'),x=el('button','del','删除');x.onclick=async()=>{if(!confirm('删除这条短信？不可恢复。'))return;const j=await post('delete='+m.id);if(!j.ok)alert('删除失败：'+(j.error||''));load()};f.append(x);b.append(f);L.append(b)}
+S.textContent=d.error?d.error:(a.length+' 条 · '+new Date().toLocaleTimeString())}catch(e){S.textContent='读取失败：'+e}}
+document.getElementById('clr').onclick=async()=>{if(!confirm('清空全部短信？不可恢复。'))return;const j=await post('clear=all');alert(j.ok?('已删除 '+j.deleted+' 条'):('部分失败：删除 '+j.deleted+'，失败 '+j.failed));load()};
+const N=document.getElementById('num'),T=document.getElementById('txt'),B=document.getElementById('snd');
+B.onclick=async()=>{const n=N.value.trim(),t=T.value;if(!n||!t){alert('请填写号码和内容');return}B.disabled=true;B.textContent='发送中…';try{const r=await fetch('/cgi-bin/sms',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({number:n,text:t})});const j=await r.json();if(j.ok){T.value='';alert('已发送');load()}else alert('发送失败：'+(j.error||''))}catch(e){alert('发送失败：'+e)}finally{B.disabled=false;B.textContent='发送'}};
+load();setInterval(load,15000);
+</script></body></html>

@@ -1,0 +1,54 @@
+#!/bin/sh
+# ims-reg-watch: once per boot, record when IMS registers. If the ims PDN has
+# been up for $GRACE s with 4G data connected and IMS is still not registered,
+# save a log snapshot and reconnect 4G once (ifup modem, about 10 s without
+# data); a reconnect has always made the baseband register.
+# This is a fallback, not a fix: the cause of the missed REGISTER is unknown.
+L=/usr/libexec/ims-sms
+D=/etc/ims-sms
+GRACE=${IMS_REG_GRACE:-90}
+LIMIT=${IMS_REG_LIMIT:-600}
+BOOT=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+
+up() { cut -d. -f1 /proc/uptime; }
+log() { logger -t ims-reg-watch "$*"; echo "$(date '+%F %T') boot=$BOOT up=$(up) $*" >> $D/log; }
+registered() { $L/qmi-raw /dev/wwan0qmi0 0x21 0x20 2>/dev/null | grep -A2 'type   = 0x10' | grep -q 'value  = 01'; }
+data_connected() { mmcli -m any -K 2>/dev/null | grep -q '^modem.generic.state *: connected$'; }
+pdn_up() { grep -q '^HANDLE=' /tmp/ims-pdn.state 2>/dev/null; }
+
+snapshot() {
+	f=$D/noreg-$(date +%Y%m%d-%H%M%S)-$BOOT.log
+	{ echo "# $1"; logread; } > $f 2>/dev/null
+	# keep the 3 newest snapshots
+	ls -t $D/noreg-*.log 2>/dev/null | sed 1,3d | while read -r o; do rm -f "$o"; done
+	log "snapshot $f"
+}
+
+[ -f $D/enabled ] || exit 0
+since=
+tried=
+end=$LIMIT
+while [ "$(up)" -lt "$end" ]; do
+	if registered; then
+		log "IMS registered${tried:+ after reconnect}"
+		exit 0
+	fi
+	if pdn_up && data_connected; then
+		[ -n "$since" ] || since=$(up)
+		if [ $(( $(up) - since )) -ge "$GRACE" ]; then
+			[ -n "$tried" ] && { log "still not registered ${GRACE}s after reconnect, giving up"; snapshot "after reconnect"; exit 1; }
+			snapshot "ims PDN up ${GRACE}s, not registered"
+			log "not registered ${GRACE}s after ims PDN up: reconnecting 4G once (fallback)"
+			ifup modem
+			tried=1
+			since=
+			end=$(( $(up) + GRACE + 300 ))
+		fi
+	else
+		since=
+	fi
+	sleep 5
+done
+log "IMS not registered by uptime ${end}s (ims PDN not up with 4G connected long enough)"
+snapshot "no ims PDN"
+exit 1

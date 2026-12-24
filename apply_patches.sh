@@ -20,6 +20,7 @@ cp "$SCRIPT_DIR/stage2/450-wcn36xx-experimental-dual-ap.patch" "$OPENWRT_DIR/pac
 cp "$SCRIPT_DIR/stage2/wcn36xx-ap-multicast-filter-fix.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/451-wcn36xx-ap-multicast-filter-fix.patch"
 cp "$SCRIPT_DIR/stage2/wcn36xx-ap-bss-update.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/452-wcn36xx-ap-bss-update.patch"
 cp "$SCRIPT_DIR/stage2/wcn36xx-ap-template-refresh.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/453-wcn36xx-ap-template-refresh.patch"
+cp "$SCRIPT_DIR/stage2/wcn36xx-tx-ack-timeout-production.patch" "$OPENWRT_DIR/package/kernel/mac80211/patches/ath/454-wcn36xx-tx-ack-timeout.patch"
 
 if grep -q 'wcn36xx' "$ATH_MK"; then
     echo "mac80211 patches already applied, skipping"

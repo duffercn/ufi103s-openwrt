@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+# SMS over IMS on the UFI103S (hybrid IMS): serve QMI service 770 (IMS DCM)
+# and keep the ims profile flags. Active only when ims-sms-setup has enabled
+# it and the rmtfs EFS sandbox is in use.
+START=16
+STOP=84
+USE_PROCD=1
+L=/usr/libexec/ims-sms
+
+start_service() {
+	[ -s /etc/rmtfs-sandbox ] && [ -f /etc/ims-sms/enabled ] || return 0
+	# Publish service 770 before the modem attaches: DPM.1.0 asks only once.
+	procd_open_instance dcm
+	procd_set_param command /usr/sbin/imsdcm-lite serve $L/ims-pdn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param respawn 3600 5 5
+	procd_close_instance
+	procd_open_instance flags
+	procd_set_param command $L/ims-flags-keeper
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+	# once per boot: log the registration time; fallback reconnect if IMS
+	# never registers (see the script)
+	procd_open_instance regwatch
+	procd_set_param command $L/ims-reg-watch
+	procd_close_instance
+}

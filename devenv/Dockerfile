@@ -25,12 +25,15 @@ RUN git clone https://git.openwrt.org/openwrt/openwrt.git openwrt && \
 
 # Apply mac80211 patches (wcn36xx/ath10k-sdio support)
 COPY --chmod=755 apply_patches.sh ./
-COPY stage2/450-wcn36xx-experimental-dual-ap.patch stage2/wcn36xx-ap-multicast-filter-fix.patch stage2/wcn36xx-ap-bss-update.patch stage2/wcn36xx-ap-template-refresh.patch ./stage2/
+COPY stage2/450-wcn36xx-experimental-dual-ap.patch stage2/wcn36xx-ap-multicast-filter-fix.patch stage2/wcn36xx-ap-bss-update.patch stage2/wcn36xx-ap-template-refresh.patch stage2/wcn36xx-tx-ack-timeout-production.patch ./stage2/
 RUN ./apply_patches.sh openwrt
+COPY --chmod=755 apply_feed_patches.sh ./
+COPY stage2/modemmanager-990-qmi-wms-list-messages-legacy-tlv.patch stage2/modemmanager-991-bearer-qmi-bind-data-port-no-effect.patch ./stage2/
 
 # Update and install feeds
 RUN cd openwrt && \
     ./scripts/feeds update -a && \
+    ../apply_feed_patches.sh . && \
     ./scripts/feeds install -a && \
     rm -rf tmp
 

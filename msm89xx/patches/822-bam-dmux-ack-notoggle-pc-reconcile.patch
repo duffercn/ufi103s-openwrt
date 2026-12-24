@@ -1,0 +1,71 @@
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -130,13 +130,14 @@
+ }
+ 
+ static bool bam_dmux_reconcile_pc(struct bam_dmux *dmux, bool pending);
++static void bam_dmux_reconcile_pc_level(struct bam_dmux *dmux);
+ 
+ static bool bam_dmux_wait_for_ack(struct bam_dmux *dmux)
+ {
+ 	unsigned long deadline = jiffies + BAM_DMUX_REMOTE_TIMEOUT;
+ 	unsigned long now;
+-	bool pc_level = false;
+-	int ret;
++	bool pc_level = false, ack_level = false;
++	int ret, ack_ret;
+ 
+ 	/* Before the first vote, there is no outstanding ACK. */
+ 	if (!dmux->vote_pending)
+@@ -175,8 +176,21 @@
+ 	 * the driver's cached state as well, or explicitly process a verified
+ 	 * PC transition using the corresponding real remote power level.
+ 	 */
+-	if (!bam_dmux_ack_changed(dmux))
++	ack_ret = irq_get_irqchip_state(dmux->pc_ack_irq,
++					IRQCHIP_STATE_LINE_LEVEL, &ack_level);
++	if (ack_ret)
+ 		return false;
++	if (ack_level == dmux->vote_ack_before) {
++		/*
++		 * The remote never toggled ACK at all. If the live PC pin
++		 * contradicts our cached state, the remote really changed
++		 * power state and its PC edge IRQ was lost. Trust the pin and
++		 * process the real transition, so the next vote starts from a
++		 * consistent state instead of failing forever with -22.
++		 */
++		bam_dmux_reconcile_pc_level(dmux);
++		return false;
++	}
+ 	ret = irq_get_irqchip_state(dmux->pc_irq,
+ 				    IRQCHIP_STATE_LINE_LEVEL, &pc_level);
+ 	if (ret)
+@@ -863,6 +877,28 @@
+ 	return ok;
+ }
+ 
++/*
++ * The remote can miss a vote entirely: no ACK toggle arrives while the PC
++ * pin has already gone low and its edge IRQ was lost. Only the power-down
++ * direction is reconciled here: tearing down stale state is safe, while
++ * allocating channels without an acknowledged vote is not. Stay silent
++ * when the pin is consistent.
++ */
++static void bam_dmux_reconcile_pc_level(struct bam_dmux *dmux)
++{
++	bool level = false;
++	int ret;
++
++	mutex_lock(&dmux->pc_lock);
++	ret = irq_get_irqchip_state(dmux->pc_irq,
++				    IRQCHIP_STATE_LINE_LEVEL, &level);
++	if (!ret && !level && READ_ONCE(dmux->pc_state) &&
++	    bam_dmux_handle_pc(dmux, false))
++		dev_warn_ratelimited(dmux->dev,
++				     "BAM PM: reconciled missed PC down transition without ACK\n");
++	mutex_unlock(&dmux->pc_lock);
++}
++
+ static irqreturn_t bam_dmux_pc_irq(int irq, void *data)
+ {
+ 	struct bam_dmux *dmux = data;

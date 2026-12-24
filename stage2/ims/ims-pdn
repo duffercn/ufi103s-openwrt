@@ -1,0 +1,53 @@
+#!/bin/sh
+# IMS PDN helper for imsdcm-lite (no ModemManager bearer).
+#   ims-pdn up <apn> <family 0=ipv4|1=ipv6> <wds-profile>   -> prints the address
+#   ims-pdn down
+# The call is bound to BAM-DMUX channel 1 (a2-mux-rmnet1 / wwan1) so the
+# Internet PDN on channel 0 (wwan0, netifd/ModemManager) is not touched.
+Q="qmicli -p -d /dev/wwan0qmi0"
+ST=/tmp/ims-pdn.state
+PORT=${IMS_PDN_PORT:-a2-mux-rmnet1}
+NETDEV=${IMS_PDN_NETDEV:-wwan1}
+log() { logger -t ims-pdn "$*"; echo "$*" >&2; }
+
+release() {
+	[ -s $ST ] || return 0
+	. $ST
+	[ -n "$HANDLE" ] && $Q --client-cid="$CID" --wds-stop-network="$HANDLE" --client-no-release-cid >/dev/null 2>&1
+	[ -n "$CID" ] && $Q --client-cid="$CID" --wds-noop >/dev/null 2>&1
+	rm -f $ST
+}
+
+case "$1" in
+up)
+	apn=$2 fam=$3 prof=$4
+	release
+	CID=$($Q --wds-bind-data-port="$PORT" --client-no-release-cid 2>&1 | sed -n "s/.*CID: '\([0-9]*\)'.*/\1/p")
+	[ -n "$CID" ] || { log "bind $PORT failed"; exit 1; }
+	echo "CID=$CID" > $ST
+	if [ "$fam" = 1 ]; then ipf=6; else ipf=4; fi
+	$Q --client-cid="$CID" --wds-set-ip-family=$ipf --client-no-release-cid >/dev/null 2>&1
+	if [ -n "$prof" ] && [ "$prof" -ge 1 ] 2>/dev/null; then sel="3gpp-profile=$prof"; else sel="apn=$apn"; fi
+	out=$($Q --client-cid="$CID" --wds-start-network="$sel,ip-type=$ipf" --client-no-release-cid 2>&1)
+	HANDLE=$(echo "$out" | sed -n "s/.*Packet data handle: '\([0-9]*\)'.*/\1/p")
+	[ -n "$HANDLE" ] || { log "start $sel ip$ipf failed: $(echo "$out" | tr '\n' ' ')"; release; exit 1; }
+	echo "HANDLE=$HANDLE" >> $ST
+	ip link set "$NETDEV" up 2>/dev/null
+	set_out=$($Q --client-cid="$CID" --wds-get-current-settings --client-no-release-cid 2>&1)
+	if [ "$ipf" = 6 ]; then
+		addr=$(echo "$set_out" | sed -n "s/.*IPv6 address: '\?\([0-9a-fA-F:]*\)\/\?.*/\1/p" | head -1)
+	else
+		addr=$(echo "$set_out" | sed -n "s/.*IPv4 address: '\?\([0-9.]*\)'\?.*/\1/p" | head -1)
+	fi
+	log "up $sel ip$ipf cid=$CID handle=$HANDLE addr=$addr"
+	echo "$set_out" | grep -iE "pcscf|p-cscf|address|mtu" | logger -t ims-pdn
+	[ -n "$addr" ] || { release; exit 1; }
+	echo "$addr"
+	;;
+down)
+	release
+	log "down"
+	;;
+*)
+	echo "usage: $0 up <apn> <fam> <profile> | down" >&2; exit 2 ;;
+esac

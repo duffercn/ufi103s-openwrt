@@ -1,0 +1,125 @@
+--- a/src/mm-broadband-modem-qmi.c
++++ b/src/mm-broadband-modem-qmi.c
+@@ -7871,6 +7871,8 @@
+     /* For each step */
+     GArray *message_array;
+     guint i;
++    /* Legacy WMS List Messages layout (tag 0x10, mode 0x11) already tried */
++    gboolean legacy_list_tried;
+ } LoadInitialSmsPartsContext;
+ 
+ static void
+@@ -8064,21 +8066,94 @@
+     qmi_message_wms_raw_read_input_unref (input);
+ }
+ 
++static void wms_list_messages_process (GTask *task, QmiMessageWmsListMessagesOutput *output, GError *error);
++static void wms_list_messages_legacy (GTask *task);
++
+ static void
+ wms_list_messages_ready (QmiClientWms *client,
+                          GAsyncResult *res,
+                          GTask *task)
+ {
+-    MMBroadbandModemQmi *self;
+-    LoadInitialSmsPartsContext *ctx;
++    QmiMessageWmsListMessagesOutput *output;
++    GError *error = NULL;
++
++    output = qmi_client_wms_list_messages_finish (client, res, &error);
++    wms_list_messages_process (task, output, error);
++}
++
++static void
++wms_list_messages_legacy_ready (QmiDevice *device,
++                                GAsyncResult *res,
++                                GTask *task)
++{
++    QmiMessage *response;
+     QmiMessageWmsListMessagesOutput *output = NULL;
+     GError *error = NULL;
++
++    response = qmi_device_command_full_finish (device, res, &error);
++    if (response) {
++        output = qmi_message_wms_list_messages_response_parse (response, &error);
++        qmi_message_unref (response);
++    }
++    wms_list_messages_process (task, output, error);
++}
++
++/*
++ * Some old firmware (e.g. MSM8916 MPSS.DPM.1.0) uses the original WMS
++ * List Messages layout: Message Tag in TLV 0x10 and Message Mode in TLV 0x11,
++ * where libqmi sends Tag 0x11 and Mode 0x12. Such firmware answers the
++ * untagged "list all" request with MissingArgument and never answers the
++ * tagged requests. Retry "list all" once with the legacy layout.
++ */
++static void
++wms_list_messages_legacy (GTask *task)
++{
++    MMBroadbandModemQmi *self;
++    LoadInitialSmsPartsContext *ctx;
++    QmiDevice *device;
++    QmiMessage *request;
++    gsize tlv;
++    guint8 mode;
++
++    self = g_task_get_source_object (task);
++    ctx  = g_task_get_task_data (task);
++    ctx->legacy_list_tried = TRUE;
++
++    mode = (ctx->step == LOAD_INITIAL_SMS_PARTS_STEP_3GPP_LIST_ALL) ?
++        QMI_WMS_MESSAGE_MODE_GSM_WCDMA : QMI_WMS_MESSAGE_MODE_CDMA;
++    mm_obj_dbg (self, "retrying list of all messages from storage '%s' with legacy TLV layout...",
++                mm_sms_storage_get_string (ctx->storage));
++
++    device = QMI_DEVICE (qmi_client_peek_device (QMI_CLIENT (ctx->client)));
++    request = qmi_message_new (QMI_SERVICE_WMS,
++                               qmi_client_get_cid (QMI_CLIENT (ctx->client)),
++                               qmi_client_get_next_transaction_id (QMI_CLIENT (ctx->client)),
++                               0x0031);
++    tlv = qmi_message_tlv_write_init (request, 0x01, NULL);
++    qmi_message_tlv_write_guint8 (request, mm_sms_storage_to_qmi_storage_type (ctx->storage), NULL);
++    qmi_message_tlv_write_complete (request, tlv, NULL);
++    tlv = qmi_message_tlv_write_init (request, 0x11, NULL);
++    qmi_message_tlv_write_guint8 (request, mode, NULL);
++    qmi_message_tlv_write_complete (request, tlv, NULL);
++
++    qmi_device_command_full (device, request, NULL, 5, NULL,
++                             (GAsyncReadyCallback)wms_list_messages_legacy_ready,
++                             task);
++    qmi_message_unref (request);
++}
++
++static void
++wms_list_messages_process (GTask *task,
++                           QmiMessageWmsListMessagesOutput *output,
++                           GError *error)
++{
++    MMBroadbandModemQmi *self;
++    LoadInitialSmsPartsContext *ctx;
+     GArray *message_array;
+ 
+     self = g_task_get_source_object (task);
+     ctx  = g_task_get_task_data (task);
+ 
+-    output = qmi_client_wms_list_messages_finish (client, res, &error);
+     if (!output) {
+         g_prefix_error (&error, "QMI operation failed: ");
+         g_task_return_error (task, error);
+@@ -8087,6 +8162,15 @@
+     }
+ 
+     if (!qmi_message_wms_list_messages_output_get_result (output, &error)) {
++        if (!ctx->legacy_list_tried &&
++            (ctx->step == LOAD_INITIAL_SMS_PARTS_STEP_3GPP_LIST_ALL ||
++             ctx->step == LOAD_INITIAL_SMS_PARTS_STEP_CDMA_LIST_ALL) &&
++            g_error_matches (error, QMI_PROTOCOL_ERROR, QMI_PROTOCOL_ERROR_MISSING_ARGUMENT)) {
++            g_error_free (error);
++            qmi_message_wms_list_messages_output_unref (output);
++            wms_list_messages_legacy (task);
++            return;
++        }
+         /* Ignore error, keep on */
+         mm_obj_dbg (self, "couldn't read SMS messages: %s", error->message);
+         g_error_free (error);

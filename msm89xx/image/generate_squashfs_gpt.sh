@@ -14,7 +14,8 @@ trap 'rm -rf "$TMPDIR"' EXIT
 IMG="${TMPDIR}/gpt.img"
 
 # Total size in 512B sectors
-TOT_SECTORS=7569408
+# UZ801v3: 7569408  |  QHYL UFI-103S: 7634944
+TOT_SECTORS=7634944
 
 # GPT boundaries
 FIRST_LBA=34

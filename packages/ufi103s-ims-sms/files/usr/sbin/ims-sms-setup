@@ -1,0 +1,212 @@
+#!/bin/sh
+# ims-sms-setup - SMS over IMS (VoLTE SMS) for the QHYL UFI103S
+#
+#   ims-sms-setup enable    copy this device's own EFS partitions, add the IMS
+#                           settings to the copy, reboot twice, verify
+#   ims-sms-setup disable   go back to the original EFS (real partitions were
+#                           never written) and reboot
+#   ims-sms-setup status    show the current state
+#
+# The modem's real EFS partitions (modemst1/modemst2/fsg/fsc) are only read.
+# rmtfs serves a copy in /etc/ims-sms/efs instead (see /etc/init.d/rmtfs).
+# The copy holds this device's own IMEI and RF calibration: never copy it to
+# another device; run `enable` on each device instead.
+
+L=/usr/libexec/ims-sms
+SHARE=/usr/share/ims-sms
+D=/etc/ims-sms
+EFS=$D/efs
+PARTS="modemst1 modemst2 fsg fsc"
+BASEBAND="UFI103_CT 20220801"
+QMI=qmi
+
+log() { echo "$*"; logger -t ims-sms "$*"; echo "$(date '+%F %T') $*" >> $D/log 2>/dev/null; }
+die() { log "ERROR: $*"; exit 1; }
+setstatus() { echo "$1" > $D/status; log "status: $1"; }
+
+do_reboot() {
+	sync
+	if [ "$NOREBOOT" = 1 ]; then log "reboot required (skipped: --no-reboot)"; return; fi
+	log "rebooting..."
+	( sleep 3; reboot ) </dev/null >/dev/null 2>&1 &
+}
+
+# limit <seconds> <command...>: busybox has no timeout(1). No added latency.
+# The watchdog must not hold our stdout open, hence the redirections.
+limit() {
+	local t=$1 p w rc; shift
+	"$@" &
+	p=$!
+	( sleep "$t"; kill "$p" ) </dev/null >/dev/null 2>&1 &
+	w=$!
+	wait "$p"; rc=$?
+	kill "$w" 2>/dev/null
+	return $rc
+}
+qmi() { limit 20 qmicli -p -d /dev/wwan0qmi0 "$@"; }
+diag() { ALLOW_WRITE=1 limit 25 ucode $L/diag.uc "$@" 2>&1; }
+
+imsa_registered() { $L/qmi-raw /dev/wwan0qmi0 0x21 0x20 2>/dev/null | grep -A2 'type   = 0x10' | grep -q 'value  = 01'; }
+imsa_sms() { $L/qmi-raw /dev/wwan0qmi0 0x21 0x21 2>/dev/null | grep -A2 'type   = 0x10' | sed -n 's/.*value  = \([0-9A-F][0-9A-F]\).*/\1/p' | head -1; }
+data_connected() { mmcli -m any -K 2>/dev/null | grep -q '^modem.generic.state *: connected$'; }
+
+ims_profile_index() {
+	$QMI --wds-get-profile-list=3gpp 2>/dev/null | awk -F"[][]" '/^[ \t]*\[[0-9]+\]/{i=$2} /APN: .ims.$/{print i; exit}'
+}
+
+baseband_ok() {
+	rev=$($QMI --dms-get-revision 2>/dev/null | sed -n "s/.*Revision: '\(.*\)'.*/\1/p")
+	[ -z "$rev" ] && rev=$(mmcli -m any 2>/dev/null | sed -n 's/.*firmware revision: //p')
+	case "$rev" in "$BASEBAND"*) return 0;; esac
+	[ "$IMS_SMS_ANY_BASEBAND" = 1 ] && { log "baseband '$rev' not verified, continuing (IMS_SMS_ANY_BASEBAND=1)"; return 0; }
+	log "baseband '$rev' is not the verified '$BASEBAND'"
+	return 1
+}
+
+# netifd (proto modemmanager) "deletes the initial EPS bearer" on every connect
+# when init_epsbearer is unset: ModemManager powers the radio down, the baseband
+# rejects the profile change (invalid-parameter-length), the radio comes back.
+# That 3 s detach lands while the IMS PDN starts and can leave IMS unregistered.
+# Any value other than default/custom makes netifd leave the bearer alone.
+eps_keep_on() {
+	[ -z "$(uci -q get network.modem.init_epsbearer)" ] || return 0
+	uci set network.modem.init_epsbearer=keep && uci commit network && log "netifd: initial EPS bearer left alone (network.modem.init_epsbearer=keep)"
+}
+eps_keep_off() {
+	[ "$(uci -q get network.modem.init_epsbearer)" = keep ] || return 0
+	uci delete network.modem.init_epsbearer && uci commit network
+}
+
+cmd_enable() {
+	[ -f $D/enabled ] && [ -s /etc/rmtfs-sandbox ] && { eps_keep_on; echo "already enabled"; cmd_status; return 0; }
+	[ -s $D/stage ] && die "setup already in progress (stage $(cat $D/stage)); see: ims-sms-setup status"
+	for p in $PARTS; do [ -b /dev/disk/by-partlabel/$p ] || [ -e /dev/disk/by-partlabel/$p ] || die "partition $p not found"; done
+	command -v ucode >/dev/null || die "ucode missing"
+	baseband_ok || die "unsupported baseband (set IMS_SMS_ANY_BASEBAND=1 to try anyway)"
+	free=$(df -k /etc | awk 'NR==2{print $4}')
+	[ "${free:-0}" -gt 32768 ] || die "need 32 MB free on overlay"
+	mkdir -p $EFS
+	rm -f $D/source.sha256.new
+	log "copying this device's EFS partitions (read only)"
+	for p in $PARTS; do
+		src=/dev/disk/by-partlabel/$p
+		dd if=$src of=$EFS/$p.tmp bs=65536 2>/dev/null || die "read $p failed"
+		a=$(sha256sum < $src | cut -d' ' -f1); b=$(sha256sum < $EFS/$p.tmp | cut -d' ' -f1)
+		[ "$a" = "$b" ] || die "copy of $p does not match"
+		mv $EFS/$p.tmp $EFS/$p
+		echo "$a  $p" >> $D/source.sha256.new
+	done
+	mv $D/source.sha256.new $D/source.sha256
+	eps_keep_on
+	echo $EFS > /etc/rmtfs-sandbox
+	echo write > $D/stage
+	setstatus "enabling: step 1/2 (write settings after reboot)"
+	echo "The device reboots twice; the whole setup takes about 3-5 minutes."
+	echo "Check progress afterwards with: ims-sms-setup status"
+	do_reboot
+}
+
+rollback() {
+	log "rolling back: $*"
+	eps_keep_off
+	rm -f /etc/rmtfs-sandbox $D/enabled $D/stage
+	setstatus "failed: $* (rolled back to the original EFS)"
+	do_reboot
+	exit 1
+}
+
+stage_write() {
+	tr '\0' ' ' < /proc/$(pidof rmtfs | cut -d' ' -f1)/cmdline 2>/dev/null | grep -q -- "-o $EFS" || rollback "rmtfs is not serving the EFS copy"
+	i=0
+	until diag ver | grep -q "$BASEBAND"; do
+		i=$((i+5)); [ $i -ge 240 ] && rollback "DIAG not reachable"
+		sleep 5
+	done
+	sleep 20
+	log "writing IMS settings into the EFS copy"
+	n=0
+	for f in $(cd $SHARE/efs && find . -type f | sort); do
+		path=${f#.}
+		ok=
+		for t in 1 2 3; do
+			r=$(diag put $SHARE/efs$path $path)
+			case "$r" in OK*) ok=1; break;; esac
+			sleep 2
+		done
+		[ -n "$ok" ] || rollback "write $path failed: $r"
+		n=$((n+1)); sleep 1
+	done
+	log "$n settings written and read back"
+	# WDS profile "ims"
+	i=0
+	until $QMI --wds-get-profile-list=3gpp >/dev/null 2>&1; do i=$((i+5)); [ $i -ge 120 ] && rollback "QMI WDS not reachable"; sleep 5; done
+	idx=$(ims_profile_index)
+	if [ -z "$idx" ]; then
+		$QMI --wds-create-profile=3gpp,name=ims,apn=ims,pdp-type=IPV4V6 >/dev/null 2>&1
+		idx=$(ims_profile_index)
+	fi
+	[ -n "$idx" ] || rollback "could not create the ims profile"
+	echo "$idx" > $D/profile
+	$L/ims-profile-flags "$idx" | logger -t ims-sms
+	diag sync | logger -t ims-sms
+	sleep 15
+	touch $D/enabled
+	echo verify > $D/stage
+	setstatus "enabling: step 2/2 (verify after reboot)"
+	do_reboot
+}
+
+stage_verify() {
+	t=0
+	while [ $t -lt 300 ]; do
+		data_connected && imsa_registered && [ "$(imsa_sms)" = 02 ] && break
+		sleep 10; t=$((t+10))
+	done
+	if ! data_connected; then rollback "4G data did not come up within 300 s"; fi
+	rm -f $D/stage
+	if imsa_registered && [ "$(imsa_sms)" = 02 ]; then
+		setstatus "enabled: IMS registered, SMS over IMS available"
+	else
+		setstatus "enabled, but IMS not registered yet (4G data OK); check later with ims-sms-setup status"
+	fi
+}
+
+cmd_resume() {
+	case "$(cat $D/stage 2>/dev/null)" in
+	write) stage_write;;
+	verify) stage_verify;;
+	esac
+}
+
+cmd_disable() {
+	rm -f /etc/rmtfs-sandbox $D/enabled $D/stage $D/profile
+	rm -rf $EFS
+	eps_keep_off
+	setstatus "disabled (original EFS; real partitions were never written)"
+	/etc/init.d/ims-dcm-lite stop 2>/dev/null
+	do_reboot
+}
+
+cmd_status() {
+	echo "status:   $(cat $D/status 2>/dev/null || echo 'not set up')"
+	[ -s $D/stage ] && echo "stage:    $(cat $D/stage) (in progress)"
+	echo "rmtfs:    $(tr '\0' ' ' < /proc/$(pidof rmtfs | cut -d' ' -f1)/cmdline 2>/dev/null)"
+	echo "baseband: $($QMI --dms-get-revision 2>/dev/null | sed -n "s/.*Revision: '\(.*\)'.*/\1/p")"
+	if [ -f $D/enabled ]; then
+		imsa_registered && echo "IMS:      registered" || echo "IMS:      not registered"
+		case "$(imsa_sms)" in 02) echo "SMS:      available (full service)";; 01) echo "SMS:      limited";; *) echo "SMS:      unavailable";; esac
+		echo "profile:  $($L/ims-profile-flags "$(cat $D/profile 2>/dev/null || echo 4)" 2>&1)"
+	fi
+	data_connected && echo "4G data:  connected" || echo "4G data:  not connected"
+}
+
+mkdir -p $D
+NOREBOOT=0
+[ "$2" = "--no-reboot" ] && NOREBOOT=1
+case "$1" in
+enable) cmd_enable;;
+disable) cmd_disable;;
+status) cmd_status;;
+resume) cmd_resume;;
+*) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2;;
+esac

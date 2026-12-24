@@ -78,6 +78,7 @@ jobs:
         cd openwrt
         rm -rf tmp
         ./scripts/feeds update -a
+        sh ../apply_feed_patches.sh .
         ./scripts/feeds install -a
 
     - name: Load diffconfig

@@ -1,0 +1,85 @@
+#!/bin/sh
+# SMS inbox for the status server (port 8088).
+# Only from the device LAN 192.168.1.0/24 with the LAN Host header.
+# GET: list (no parameters). POST form (same-origin only): delete one id, or clear all.
+# POST JSON (same-origin only): {"number":"...","text":"..."} sends one SMS.
+deny() { printf 'Status: 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nforbidden\n'; exit 0; }
+case "$REMOTE_ADDR" in 192.168.1.*|::ffff:192.168.1.*) ;; *) deny;; esac
+case "$HTTP_HOST" in 192.168.1.1|192.168.1.1:8088) ;; *) deny;; esac
+hdr() { printf 'Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n'; }
+ids() { mmcli -m any --messaging-list-sms 2>/dev/null | sed -n 's|.*/SMS/\([0-9][0-9]*\).*|\1|p' | sort -nr; }
+
+if [ "$REQUEST_METHOD" = POST ]; then
+	case "$HTTP_ORIGIN" in http://192.168.1.1|http://192.168.1.1:8088) ;; *) deny;; esac
+	case "$CONTENT_TYPE" in
+	application/json*)
+		case "$CONTENT_LENGTH" in ''|*[!0-9]*) deny;; esac
+		[ "$CONTENT_LENGTH" -le 4096 ] || deny
+		body=$(head -c "$CONTENT_LENGTH")
+		hdr
+		num=$(printf '%s' "$body" | jsonfilter -e '@.number' 2>/dev/null)
+		txt=$(printf '%s' "$body" | jsonfilter -e '@.text' 2>/dev/null)
+		case "$num" in ''|*[!0-9+]*) printf '{"ok":false,"error":"bad number"}\n'; exit 0;; esac
+		if [ "${#num}" -lt 5 ] || [ "${#num}" -gt 20 ]; then
+			printf '{"ok":false,"error":"bad number"}\n'; exit 0
+		fi
+		case "$txt" in '') printf '{"ok":false,"error":"empty text"}\n'; exit 0;; esac
+		if [ "${#txt}" -gt 1000 ]; then
+			printf '{"ok":false,"error":"text too long"}\n'; exit 0
+		fi
+		# mmcli property strings: quote the value and escape backslash/quote.
+		esc=$(printf '%s' "$txt" | sed 's/\\/\\\\/g; s/"/\\"/g')
+		out=$(mmcli -m any --messaging-create-sms="text=\"$esc\",number=$num" 2>&1)
+		id=$(printf '%s' "$out" | sed -n 's|.*/SMS/\([0-9][0-9]*\).*|\1|p')
+		if [ -z "$id" ]; then
+			logger -t sms-inbox "send create failed from $REMOTE_ADDR: $out"
+			printf '{"ok":false,"error":"create failed"}\n'; exit 0
+		fi
+		if mmcli -m any -s "$id" --send >/dev/null 2>&1; then
+			logger -t sms-inbox "sent sms $id to $num from $REMOTE_ADDR"
+			printf '{"ok":true,"id":%s}\n' "$id"
+		else
+			logger -t sms-inbox "send sms $id failed from $REMOTE_ADDR"
+			printf '{"ok":false,"error":"send failed"}\n'
+		fi
+		exit 0
+		;;
+	application/x-www-form-urlencoded*)
+		;;
+	*) deny;;
+	esac
+	case "$CONTENT_LENGTH" in ''|*[!0-9]*) deny;; esac
+	[ "$CONTENT_LENGTH" -le 64 ] || deny
+	body=$(head -c "$CONTENT_LENGTH")
+	hdr
+	case "$body" in
+	delete=*)
+		id=${body#delete=}
+		case "$id" in ''|*[!0-9]*) printf '{"ok":false,"error":"bad id"}\n'; exit 0;; esac
+		ids | grep -qx "$id" || { printf '{"ok":false,"error":"not found"}\n'; exit 0; }
+		mmcli -m any --messaging-delete-sms="$id" >/dev/null 2>&1 && printf '{"ok":true,"deleted":1}\n' || printf '{"ok":false,"error":"delete failed"}\n'
+		logger -t sms-inbox "delete $id from $REMOTE_ADDR"
+		;;
+	clear=all)
+		n=0; f=0
+		for id in $(ids); do
+			if mmcli -m any --messaging-delete-sms="$id" >/dev/null 2>&1; then n=$((n+1)); else f=$((f+1)); fi
+		done
+		logger -t sms-inbox "clear all: $n deleted, $f failed, from $REMOTE_ADDR"
+		printf '{"ok":%s,"deleted":%d,"failed":%d}\n' "$([ $f = 0 ] && echo true || echo false)" $n $f
+		;;
+	*) printf '{"ok":false,"error":"bad request"}\n';;
+	esac
+	exit 0
+fi
+
+[ "$REQUEST_METHOD" = GET ] || deny
+hdr
+mmcli -m any --messaging-list-sms >/dev/null 2>&1 || { printf '{"error":"modem unavailable","sms":[]}\n'; exit 0; }
+printf '{"sms":['
+sep=
+for id in $(ids | head -50); do
+	j=$(mmcli -s "$id" -J 2>/dev/null) || continue
+	printf '%s{"id":%s,"d":%s}' "$sep" "$id" "$j"; sep=,
+done
+printf ']}\n'

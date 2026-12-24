@@ -37,10 +37,21 @@ start_service() {
 	procd_set_param oom_score_adj $OOM_ADJ
 
 	# Run in foreground so procd can supervise:
-	# -P: POSIX shared memory backend
-	# -r: allow read-only mode fallback if storage is not writable
-	# -s: enable shared memory regions as needed
-	procd_set_param command "$PROG" -P -r -s
+	# -P: use /dev/disk/by-partlabel/<name> (or <dir>/<name> with -o)
+	# -r: read-only: modem EFS writes stay in rmtfs memory, never reach flash
+	# -s: notify systemd/procd style readiness
+	#
+	# Optional EFS sandbox (used by ufi103s-ims-sms): when /etc/rmtfs-sandbox
+	# names a directory holding complete copies of modemst1, modemst2, fsg and
+	# fsc, serve those copies read-write instead. The real partitions are never
+	# written. Remove /etc/rmtfs-sandbox and reboot to return to the default.
+	SB=$(cat /etc/rmtfs-sandbox 2>/dev/null)
+	if [ -n "$SB" ] && [ -s "$SB/modemst1" ] && [ -s "$SB/modemst2" ] && [ -s "$SB/fsg" ] && [ -s "$SB/fsc" ]; then
+		logger -t rmtfs "EFS sandbox: $SB (writable copies, real partitions untouched)"
+		procd_set_param command "$PROG" -P -o "$SB" -s
+	else
+		procd_set_param command "$PROG" -P -r -s
+	fi
 
 	# Auto-restart on crash: (threshold_ms timeout_s retries)
 	procd_set_param respawn 3600 5 5

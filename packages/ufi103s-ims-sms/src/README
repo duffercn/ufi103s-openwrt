@@ -1,0 +1,9 @@
+imsdcm-lite.c  - QMI service 770 (IMS DCM) server for hybrid IMS, this project.
+diag-sip.c     - DIAG IMS/SIP log capture (narrow mask), this project.
+qmi-raw.c      - from baiyunquan/msm8916-openwrt packages/qmi-raw (commit dea5fc3,
+                 GPL-2.0-or-later); local change: QMI_CID=<n> reuses a client id.
+EFS items in files/usr/share/ims-sms/efs: 41 IMS items from the CMCC MCFG
+(mcfg/generic/china/cmcc/csfb/ss/commerci/mcfg_sw.mbn, SHA256 d8ad9027...)
+intersected with this baseband's /nv/item_files/conf/ims.conf, with
+ims_hybrid_enable=01, plus modem/mmode ue_usage_setting=01,
+voice_domain_pref=03, sms_domain_pref=01.

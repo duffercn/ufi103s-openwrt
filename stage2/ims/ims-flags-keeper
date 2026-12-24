@@ -1,0 +1,11 @@
+#!/bin/sh
+D=$(dirname "$0"); prof=$(cat $D/ims-profile 2>/dev/null || echo 4)
+i=0; last=
+while :; do
+	if [ -c /dev/wwan0qmi0 ]; then
+		out=$($D/ims-profile-flags "$prof" 2>&1); rc=$?
+		case "$out" in *already*) ;; *) [ "$out" != "$last" ] && logger -t ims-dcm "$out"; last=$out;; esac
+		[ $rc = 0 ] && [ $i -ge 0 ] && { [ -z "$ok" ] && logger -t ims-dcm "profile $prof flags ok after ${i}s"; ok=1; }
+	fi
+	if [ -n "$ok" ]; then sleep 120; else sleep 1; i=$((i+1)); fi
+done

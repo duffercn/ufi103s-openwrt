@@ -1,0 +1,7 @@
+#!/bin/sh /etc/rc.common
+# Continues a pending `ims-sms-setup enable` after its reboots.
+START=99
+boot() {
+	[ -s /etc/ims-sms/stage ] || return 0
+	( /usr/sbin/ims-sms-setup resume </dev/null >/dev/null 2>&1 & )
+}

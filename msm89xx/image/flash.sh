@@ -8,7 +8,8 @@
 set -euo pipefail
 
 # Must match TOT_SECTORS in generate_squashfs_gpt.sh
-TOT_SECTORS=7569408
+# UZ801v3: 7569408  |  QHYL UFI-103S: 7634944
+TOT_SECTORS=7634944
 
 # Temp files - cleaned up on exit
 firmware_tmp=""
