@@ -8,6 +8,11 @@
 #   stage 1: restart imsdcm-lite (QMI 770 server) -> re-establishes IMS PDN
 #   stage 2: if still unregistered, reconnect 4G once (ifup modem)
 #   stage 3: if still unregistered, hold for a long cooldown, then retry
+# Also proactively re-registers before the ~1 h SIP registration expires:
+# the modem never refreshes REGISTER on its own (captured with diag-sip:
+# no REGISTER between registration and expiry), so after REFRESH seconds of
+# being registered we restart imsdcm-lite, which makes the modem send a fresh
+# REGISTER while the old registration is still valid.
 # It never runs while the boot-time regwatch is still active.
 L=/usr/libexec/ims-sms
 D=/etc/ims-sms
@@ -17,6 +22,7 @@ GRACE=${IMS_WATCH_GRACE:-60}
 INTERVAL=${IMS_WATCH_INTERVAL:-30}
 COOLDOWN=${IMS_WATCH_COOLDOWN:-900}
 START_AFTER=${IMS_WATCH_START:-180}
+REFRESH=${IMS_WATCH_REFRESH:-3000}
 BOOT=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
 
 up() { cut -d. -f1 /proc/uptime; }
@@ -36,17 +42,29 @@ snapshot() {
 since=
 stage=0
 hold_until=0
+reg_since=
 while :; do
 	sleep $INTERVAL
 	[ "$(up)" -ge "$START_AFTER" ] || continue
 	# let the boot-time watch finish its own grace/reconnect logic first
 	pgrep -f "$L/ims-reg-watch" >/dev/null 2>&1 && continue
 	if registered; then
+		if [ -n "$reg_since" ] && [ $(( $(up) - reg_since )) -ge "$REFRESH" ]; then
+			log "registered for ${REFRESH}s: proactive re-register (restart imsdcm-lite)"
+			kill $(pgrep -f "^/usr/sbin/imsdcm-lite serve") 2>/dev/null
+			reg_since=$(up)
+			since=
+			stage=0
+			hold_until=0
+			continue
+		fi
+		[ -n "$reg_since" ] || reg_since=$(up)
 		[ "$stage" != 0 ] && log "IMS registered again"
 		since=
 		stage=0
 		continue
 	fi
+	reg_since=
 	if ! pdn_up || ! data_connected; then
 		since=
 		continue
